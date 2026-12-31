@@ -18,11 +18,12 @@ import (
 
 const isAndroid = true
 
-func platformPreviewBudget() int64 { return 128 << 20 }
-func platformMaxPreviewEdge() int  { return 4096 }
-func platformDefaultInfoOpen() bool {
-	return false
-}
+func platformPreviewBudget() int64      { return 128 << 20 }
+func platformMaxPreviewEdge() int       { return 4096 }
+func platformDefaultInfoOpen() bool     { return false }
+func platformWorkerCount() int          { return 1 }
+func platformPreloadRadius() int        { return 1 }
+func platformEagerFullResolution() bool { return false }
 
 func platformDefaultBrowseRoot() string {
 	return "/storage/emulated/0"

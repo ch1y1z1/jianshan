@@ -51,25 +51,46 @@ func listSubdirsAndPhotoCount(dir string) ([]folderEntry, int, error) {
 
 func (a *app) openFolderBrowser() {
 	a.folderBrowserOpenSig.Set(true)
-	target := a.dir
-	if target == "" {
-		target = a.lastDir
-	}
-	if target != "" && !isExistingDir(target) {
-		target = ""
-	}
-	if target == "" {
-		root := platformDefaultBrowseRoot()
-		dcim := filepath.Join(root, "DCIM")
-		if isExistingDir(dcim) {
-			target = dcim
-		} else {
-			target = root
-		}
-	}
-	a.browseFolder(target)
+	a.browseLoadingSig.Set(true)
+	a.browseErrSig.Set("")
 	a.refreshStoragePermission()
 	a.refreshStorageVolumes()
+
+	curDir, lastDir := a.dir, a.lastDir
+	win := a.win
+	resolve := func() {
+		target := curDir
+		if target == "" {
+			target = lastDir
+		}
+		if target != "" && !isExistingDir(target) {
+			target = ""
+		}
+		if target == "" {
+			root := platformDefaultBrowseRoot()
+			dcim := filepath.Join(root, "DCIM")
+			if isExistingDir(dcim) {
+				target = dcim
+			} else {
+				target = root
+			}
+		}
+		apply := func() {
+			if a.folderBrowserOpenSig.Peek() {
+				a.browseFolder(target)
+			}
+		}
+		if win != nil {
+			win.Update(apply)
+		} else {
+			apply()
+		}
+	}
+	if win != nil {
+		go resolve()
+	} else {
+		resolve()
+	}
 }
 
 func (a *app) refreshStorageVolumes() {
@@ -97,11 +118,29 @@ func (a *app) refreshStorageVolumes() {
 func (a *app) refreshFolderBrowser() {
 	a.refreshStoragePermission()
 	a.refreshStorageVolumes()
-	dir := a.browseDirSig.Peek()
-	if dir == "" || !isExistingDir(dir) {
-		dir = platformDefaultBrowseRoot()
+	cur := a.browseDirSig.Peek()
+	win := a.win
+	resolve := func() {
+		dir := cur
+		if dir == "" || !isExistingDir(dir) {
+			dir = platformDefaultBrowseRoot()
+		}
+		apply := func() {
+			if a.folderBrowserOpenSig.Peek() {
+				a.browseFolder(dir)
+			}
+		}
+		if win != nil {
+			win.Update(apply)
+		} else {
+			apply()
+		}
 	}
-	a.browseFolder(dir)
+	if win != nil {
+		go resolve()
+	} else {
+		resolve()
+	}
 }
 
 func (a *app) refreshStoragePermission() {

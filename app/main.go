@@ -66,9 +66,16 @@ func main() {
 				a.loadFolderAsync(path)
 			}
 		} else if isAndroid && a.lastDir != "" {
-			if st, err := os.Stat(a.lastDir); err == nil && st.IsDir() {
-				a.loadFolderAsync(a.lastDir)
-			}
+			lastDir := a.lastDir
+			go func() {
+				if isExistingDir(lastDir) && a.win != nil {
+					a.win.Update(func() {
+						if a.dir == "" && !a.loadingSig.Peek() {
+							a.loadFolderAsync(lastDir)
+						}
+					})
+				}
+			}()
 		}
 	})
 	mygo.App.OnOpenFile(func(path string) {

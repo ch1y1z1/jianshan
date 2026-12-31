@@ -22,9 +22,10 @@ func readJPEGThumbnail(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	// Keep this a prefix read: a large main JPEG may be much bigger than the
-	// prefix while its EXIF thumbnail is still near the beginning.
-	data, err := io.ReadAll(io.LimitReader(f, 8<<20))
+	// Keep this a small prefix read: JPEG APP1 EXIF segments are capped at
+	// 64 KiB by the JPEG spec, so 256 KiB covers EXIF thumbnails and leading
+	// APP headers without pulling megabytes over USB OTG.
+	data, err := io.ReadAll(io.LimitReader(f, 256<<10))
 	if err != nil {
 		return nil, err
 	}

@@ -17,6 +17,11 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+const (
+	jpegHeaderReadLimit = 64 << 10
+	rawHeaderReadLimit  = 256 << 10
+)
+
 var previewExtensions = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true, ".tif": true, ".tiff": true}
 var rawExtensions = map[string]bool{".cr2": true, ".cr3": true, ".nef": true, ".nrw": true, ".arw": true, ".orf": true, ".rw2": true, ".raf": true, ".dng": true, ".pef": true, ".srw": true}
 
@@ -26,6 +31,10 @@ func supportedExtension(ext string) bool {
 }
 
 func scanFolder(dir string) ([]photo, error) { return scanFolderContext(context.Background(), dir) }
+
+// scanFolderContext enumerates supported image files in dir using directory
+// entries only (without opening individual files). EXIF metadata is loaded
+// lazily on demand so large camera cards over USB/FUSE open immediately.
 func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -47,24 +56,45 @@ func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		p := photo{Path: filepath.Join(dir, entry.Name()), Name: entry.Name(), Ext: ext, Size: info.Size(), Modified: info.ModTime()}
-		// Scanning reads only a bounded header. Pixel decoding is scheduled on
-		// demand for the single image or currently visible grid cells.
-		if data, err := readHeader(p.Path); err == nil {
-			p.Meta = metadataFromBytes(data, ext)
-		}
-		photos = append(photos, p)
+		photos = append(photos, photo{
+			Path:     filepath.Join(dir, entry.Name()),
+			Name:     entry.Name(),
+			Ext:      ext,
+			Size:     info.Size(),
+			Modified: info.ModTime(),
+		})
 	}
 	return photos, nil
 }
+
+func headerReadLimit(ext string) int64 {
+	ext = strings.ToLower(ext)
+	if ext == ".jpg" || ext == ".jpeg" {
+		return jpegHeaderReadLimit
+	}
+	return rawHeaderReadLimit
+}
+
 func readHeader(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, 1<<20))
+	return io.ReadAll(io.LimitReader(f, headerReadLimit(filepath.Ext(path))))
 }
+
+func readPhotoMetadata(path, ext string) (metadata, error) {
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(path))
+	}
+	data, err := readHeader(path)
+	if err != nil {
+		return metadata{}, err
+	}
+	return metadataFromBytes(data, ext), nil
+}
+
 func metadataFromBytes(data []byte, ext string) metadata {
 	m := metadata{}
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {

@@ -213,8 +213,39 @@ func (a *app) cachedImageAtLeast(p photo, large bool, edge int) *ui.Bitmap {
 	return best.bitmap
 }
 
+// clearPhotoErrors drops cached decode failures for path so navigating back or
+// tapping retry can recover after a transient USB/card-reader EIO.
+func (a *app) clearPhotoErrors(path string) bool {
+	if path == "" {
+		return false
+	}
+	cleared := false
+	for key, entry := range a.images {
+		if key.path == path && !entry.pending && entry.err != nil {
+			delete(a.images, key)
+			cleared = true
+		}
+	}
+	return cleared
+}
+
+func (a *app) retryPhoto(path string) {
+	if path == "" {
+		return
+	}
+	for key, entry := range a.images {
+		if key.path == path && (entry.err != nil || entry.pending) {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+			delete(a.images, key)
+		}
+	}
+	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
+}
+
 func (a *app) startWorkers() {
-	for range 2 {
+	for range platformWorkerCount() {
 		go func() {
 			for {
 				// Poll urgent work first, then regular visible work, and only then
@@ -269,7 +300,7 @@ func (a *app) processPreviewJob(job previewJob) {
 			edge = thumbnailEdge
 		}
 	}
-	img, err := decodePhoto(job.ctx, job.photo, edge)
+	img, meta, hasMeta, err := decodePhotoWithMeta(job.ctx, job.photo, edge)
 	if job.ctx.Err() != nil {
 		return
 	}
@@ -291,6 +322,9 @@ func (a *app) processPreviewJob(job previewJob) {
 			job.entry.cancel = nil
 		}
 		job.entry.bitmap, job.entry.err, job.entry.pending, job.entry.bytes = bitmap, err, false, size
+		if err == nil && hasMeta {
+			a.applyPhotoMetadata(job.photo.Path, meta)
+		}
 		a.trimImages(job.key.large, job.key)
 		a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	})
@@ -325,18 +359,26 @@ func (a *app) trimImages(large bool, keep imageKey) {
 }
 
 func decodePhoto(ctx context.Context, p photo, edge int) (image.Image, error) {
+	img, _, _, err := decodePhotoWithMeta(ctx, p, edge)
+	return img, err
+}
+
+func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, metadata, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, metadata{}, false, err
 	}
 	var data []byte
 	var err error
+	usedThumb := false
 	if p.isRaw() {
 		data, err = rawPreview(ctx, p.Path)
 	} else if edge <= thumbnailEdge && (p.Ext == ".jpg" || p.Ext == ".jpeg") {
 		// EXIF thumbnails are already close to grid size and avoid decoding the
 		// camera's full-resolution JPEG. The complete file remains the fallback.
 		data, err = readJPEGThumbnail(ctx, p.Path)
-		if err != nil {
+		if err == nil {
+			usedThumb = true
+		} else {
 			data, err = readEncoded(p.Path, 512<<20)
 		}
 	} else {
@@ -345,20 +387,20 @@ func decodePhoto(ctx context.Context, p photo, edge int) (image.Image, error) {
 		data, err = readEncoded(p.Path, 512<<20)
 	}
 	if err != nil {
-		return nil, err
+		return nil, metadata{}, false, err
 	}
 	jpegLike := p.isRaw() || p.Ext == ".jpg" || p.Ext == ".jpeg"
 	if !jpegLike {
 		cfg, _, decodeErr := image.DecodeConfig(bytes.NewReader(data))
 		if decodeErr != nil {
-			return nil, decodeErr
+			return nil, metadata{}, false, decodeErr
 		}
 		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 120_000_000 {
-			return nil, errors.New("图片尺寸超过当前版本的读取范围")
+			return nil, metadata{}, false, errors.New("图片尺寸超过当前版本的读取范围")
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, metadata{}, false, err
 	}
 	var img image.Image
 	if jpegLike {
@@ -367,23 +409,39 @@ func decodePhoto(ctx context.Context, p photo, edge int) (image.Image, error) {
 		img, _, err = image.Decode(bytes.NewReader(data))
 	}
 	if err != nil {
-		return nil, err
+		return nil, metadata{}, false, err
+	}
+	var meta metadata
+	hasMeta := false
+	if !p.isRaw() && !usedThumb {
+		meta = metadataFromBytes(data, p.Ext)
+		hasMeta = true
 	}
 	// Embedded previews sometimes have their own orientation. Prefer it,
 	// falling back to the camera's RAW orientation when the preview has none.
-	orientation := parseJPEGMetadata(data, metadata{}).Orientation
+	orientation := meta.Orientation
+	if orientation == 0 {
+		orientation = parseJPEGMetadata(data, metadata{}).Orientation
+	}
 	if orientation == 0 {
 		orientation = p.Meta.Orientation
+	}
+	if orientation == 0 && p.isRaw() && !p.MetaLoaded {
+		if rawMeta, rawErr := readPhotoMetadata(p.Path, p.Ext); rawErr == nil {
+			meta = rawMeta
+			hasMeta = true
+			orientation = rawMeta.Orientation
+		}
 	}
 	img = orientImage(img, orientation)
 	b := img.Bounds()
 	if max(b.Dx(), b.Dy()) <= edge {
-		return img, nil
+		return img, meta, hasMeta, nil
 	}
 	scale := float64(edge) / float64(max(b.Dx(), b.Dy()))
 	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*scale)), max(1, int(float64(b.Dy())*scale))))
 	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
-	return dst, nil
+	return dst, meta, hasMeta, nil
 }
 
 func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {

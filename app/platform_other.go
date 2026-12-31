@@ -10,9 +10,12 @@ import (
 
 const isAndroid = false
 
-func platformPreviewBudget() int64  { return 192 << 20 }
-func platformMaxPreviewEdge() int   { return 8192 }
-func platformDefaultInfoOpen() bool { return true }
+func platformPreviewBudget() int64      { return 192 << 20 }
+func platformMaxPreviewEdge() int       { return 8192 }
+func platformDefaultInfoOpen() bool     { return true }
+func platformWorkerCount() int          { return 2 }
+func platformPreloadRadius() int        { return 2 }
+func platformEagerFullResolution() bool { return true }
 
 func platformDefaultBrowseRoot() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

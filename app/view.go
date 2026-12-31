@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
@@ -14,6 +15,22 @@ func (a *app) view() {
 	c := ui.Current()
 	ui.Effect(func() {
 		a.applyTheme(c)
+	})
+	// Load single-photo EXIF on demand when the info panel is visible.
+	ui.Effect(func() {
+		if !a.infoOpenSig.Get() {
+			return
+		}
+		if p, ok := a.selectedPhotoTracked(); ok && !p.MetaLoaded {
+			a.ensurePhotoMetadataAsync(p)
+		}
+	})
+	// Populate folder-wide EXIF only when an EXIF sort or ISO filter is active.
+	ui.Effect(func() {
+		_ = a.photosRevSig.Get()
+		if a.sortSig.Get().needsMetadata() || a.filterHasISOSig.Get() {
+			a.ensureFolderMetadataAsync()
+		}
 	})
 	// Reconcile selection whenever the visible photo list changes.
 	ui.Effect(func() {
@@ -187,10 +204,19 @@ func (a *app) applyTheme(c *ui.Context) {
 	switch a.themeModeSig.Get() {
 	case 1:
 		c.SetTheme(makeLightTheme())
+		if a.win != nil {
+			mygo.SystemBars.SetStyle(mygo.BarStyleDark)
+		}
 	case 2:
 		c.SetThemes(makeLightTheme(), makeDarkTheme())
+		if a.win != nil {
+			mygo.SystemBars.SetStyle(mygo.BarStyleAuto)
+		}
 	default:
 		c.SetTheme(makeDarkTheme())
+		if a.win != nil {
+			mygo.SystemBars.SetStyle(mygo.BarStyleLight)
+		}
 	}
 }
 
@@ -494,13 +520,16 @@ func (a *app) imageStage(c *ui.Context) {
 			return stageOutcome{state: "loading"}
 		}
 		if a.viewer.path != p.Path {
+			a.clearPhotoErrors(p.Path)
 			a.viewer = imageViewport{el: a.viewer.el, path: p.Path, viewport: a.viewer.viewport}
 		}
 		items := a.visiblePhotosTracked()
 		idx := a.currentVisibleIndexTracked(items)
 		baseTarget := a.singlePreviewEdge(c)
 		previewTarget := a.zoomedPreviewEdge(p, baseTarget)
-		a.preloadAdjacent(items, idx, baseTarget)
+		if !isAndroid {
+			a.preloadAdjacent(items, idx, baseTarget)
+		}
 
 		var placeholder *ui.Bitmap
 		var bm *ui.Bitmap
@@ -524,6 +553,9 @@ func (a *app) imageStage(c *ui.Context) {
 		}
 		switch {
 		case bm != nil:
+			if isAndroid {
+				a.preloadAdjacent(items, idx, baseTarget)
+			}
 			a.preloadFullResolution(p, previewTarget)
 			a.updateStageBitmap(bm)
 			return stageOutcome{state: "image"}
@@ -550,10 +582,21 @@ func (a *app) imageStage(c *ui.Context) {
 				a.photoCanvas(c)
 			}, func() {
 				ui.Show(func() bool { return stage.Get().state == "error" }, func() {
-					ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+					ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(16)).Children(func() {
 						ui.Text("无法显示这张图片").Style(s.TextColor(s.Hex("#eceeeb")))
 						ui.Show(func() bool { return stage.Get().errText != "" }, func() {
 							ui.Text(func() string { return stage.Get().errText }).Style(s.MaxWidth(500), s.MaxLines(3), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						})
+						ui.Show(func() bool {
+							msg := strings.ToLower(stage.Get().errText)
+							return strings.Contains(msg, "input/output error") || strings.Contains(msg, "no such file")
+						}, func() {
+							ui.Text("外置读卡器连接可能已断开，插稳后可点重试").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						})
+						ui.Button("重试").OnClick(func() {
+							if p, ok := a.selectedPhoto(); ok {
+								a.retryPhoto(p.Path)
+							}
 						})
 					})
 				}, func() {
@@ -679,6 +722,9 @@ func (a *app) zoomedPreviewEdge(p photo, base int) int {
 }
 
 func (a *app) preloadFullResolution(p photo, currentEdge int) {
+	if !platformEagerFullResolution() {
+		return
+	}
 	maxEdge := platformMaxPreviewEdge()
 	target := maxEdge
 	if p.Meta.Width > 0 && p.Meta.Height > 0 {
@@ -690,12 +736,11 @@ func (a *app) preloadFullResolution(p photo, currentEdge int) {
 	}
 }
 
-const singlePreloadRadius = 2
-
 func (a *app) preloadAdjacent(items []photo, idx, edge int) {
-	keep := make(map[string]bool, singlePreloadRadius*2+1)
+	radius := platformPreloadRadius()
+	keep := make(map[string]bool, radius*2+1)
 	if idx >= 0 && idx < len(items) {
-		for n := max(0, idx-singlePreloadRadius); n <= min(len(items)-1, idx+singlePreloadRadius); n++ {
+		for n := max(0, idx-radius); n <= min(len(items)-1, idx+radius); n++ {
 			keep[items[n].Path] = true
 		}
 	}
@@ -707,7 +752,7 @@ func (a *app) preloadAdjacent(items []photo, idx, edge int) {
 	if idx < 0 || idx >= len(items) {
 		return
 	}
-	for n := max(0, idx-singlePreloadRadius); n <= min(len(items)-1, idx+singlePreloadRadius); n++ {
+	for n := max(0, idx-radius); n <= min(len(items)-1, idx+radius); n++ {
 		if n != idx {
 			a.preloadImage(items[n], edge)
 		}
@@ -834,6 +879,7 @@ func (a *app) infoPanel() {
 		ui.Column().Style(s.Padding(20, 18), s.Gap(16)).Selectable().Children(func() {
 			ui.Text("照片信息").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			ui.Dynamic(func() {
+				_ = a.metaRevSig.Get()
 				p, ok := a.selectedPhotoTracked()
 				if !ok {
 					ui.Text("选择一张图片后显示").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))

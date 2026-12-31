@@ -38,6 +38,14 @@ func (s sortMode) label() string {
 	return []string{"文件名", "修改时间", "文件大小", "文件类型", "拍摄时间", "像素尺寸", "ISO", "光圈", "快门", "焦距", "相机"}[s]
 }
 
+func (s sortMode) needsMetadata() bool {
+	switch s {
+	case sortCaptured, sortPixels, sortISO, sortAperture, sortShutter, sortFocal, sortCamera:
+		return true
+	}
+	return false
+}
+
 type metadata struct {
 	Camera, Lens, ISO, Shutter, Aperture, FocalLength string
 	Captured                                          time.Time
@@ -50,6 +58,7 @@ type photo struct {
 	Size            int64
 	Modified        time.Time
 	Meta            metadata
+	MetaLoaded      bool
 }
 
 func (p photo) isRaw() bool       { return rawExtensions[p.Ext] }

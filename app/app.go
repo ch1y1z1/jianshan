@@ -46,6 +46,7 @@ type app struct {
 	statusErrorSig       *ui.Signal[bool]
 	themeModeSig         *ui.Signal[int] // 0 dark, 1 light, 2 system
 	imageRevSig          *ui.Signal[uint64]
+	metaRevSig           *ui.Signal[uint64]
 	viewportRevSig       *ui.Signal[uint64]
 	zoomEdgeSig          *ui.Signal[int]
 	pickedRevSig         *ui.Signal[uint64]
@@ -61,6 +62,10 @@ type app struct {
 
 	// Picked photo paths for culling / export / share.
 	picked map[string]bool
+
+	// Lazy EXIF metadata tracking (owned by the UI thread).
+	metaPending       map[string]bool
+	folderMetaStarted bool
 
 	// Visible list cache keyed on filter/sort/photos/picked state.
 	visible        []photo
@@ -109,6 +114,7 @@ func newApp() *app {
 		statusErrorSig:       ui.NewSignal(true),
 		themeModeSig:         ui.NewSignal(0),
 		imageRevSig:          ui.NewSignal(uint64(0)),
+		metaRevSig:           ui.NewSignal(uint64(0)),
 		viewportRevSig:       ui.NewSignal(uint64(0)),
 		zoomEdgeSig:          ui.NewSignal(0),
 		pickedRevSig:         ui.NewSignal(uint64(0)),
@@ -122,6 +128,7 @@ func newApp() *app {
 		browseLoadingSig:     ui.NewSignal(false),
 		browseErrSig:         ui.NewSignal(""),
 		picked:               make(map[string]bool),
+		metaPending:          make(map[string]bool),
 		ctx:                  ctx,
 		cancel:               cancel,
 		jobs:                 make(chan previewJob, 64),
@@ -152,7 +159,10 @@ func (a *app) setPhotos(dir string, photos []photo, selectedPath string) {
 	}
 	a.photos = photos
 	clear(a.picked)
+	clear(a.metaPending)
+	a.folderMetaStarted = false
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
+	a.metaRevSig.Set(a.metaRevSig.Peek() + 1)
 	a.dirSig.Set(dir)
 	a.resetFilters()
 	a.invalidatePhotos()
@@ -167,6 +177,113 @@ func (a *app) setPhotos(dir string, photos []photo, selectedPath string) {
 			}
 		}
 	}
+}
+
+func (a *app) applyPhotoMetadata(path string, meta metadata) {
+	a.applyPhotoMetadataBatch(map[string]metadata{path: meta})
+}
+
+func (a *app) applyPhotoMetadataBatch(updates map[string]metadata) {
+	if len(updates) == 0 {
+		return
+	}
+	changed := false
+	for i := range a.photos {
+		meta, ok := updates[a.photos[i].Path]
+		if !ok {
+			continue
+		}
+		delete(a.metaPending, a.photos[i].Path)
+		a.photos[i].Meta = meta
+		a.photos[i].MetaLoaded = true
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	a.metaRevSig.Set(a.metaRevSig.Peek() + 1)
+	if a.sortSig.Peek().needsMetadata() || a.filterHasISOSig.Peek() {
+		a.invalidatePhotos()
+		a.photosRevSig.Set(a.photosRevSig.Peek() + 1)
+	}
+}
+
+func (a *app) ensurePhotoMetadataAsync(p photo) {
+	if a.win == nil || p.Path == "" || p.MetaLoaded || a.metaPending[p.Path] {
+		return
+	}
+	a.metaPending[p.Path] = true
+	generation, ctx, win := a.generation, a.ctx, a.win
+	path, ext := p.Path, p.Ext
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		meta, err := readPhotoMetadata(path, ext)
+		if ctx.Err() != nil {
+			return
+		}
+		win.Update(func() {
+			if a.generation != generation {
+				return
+			}
+			delete(a.metaPending, path)
+			if err != nil {
+				return
+			}
+			a.applyPhotoMetadata(path, meta)
+		})
+	}()
+}
+
+// ensureFolderMetadataAsync populates EXIF headers in the background only when
+// the user chooses an EXIF-based sort or ISO filter.
+func (a *app) ensureFolderMetadataAsync() {
+	if a.win == nil || a.folderMetaStarted || len(a.photos) == 0 {
+		return
+	}
+	var pending []photo
+	for _, p := range a.photos {
+		if !p.MetaLoaded {
+			pending = append(pending, p)
+		}
+	}
+	if len(pending) == 0 {
+		a.folderMetaStarted = true
+		return
+	}
+	a.folderMetaStarted = true
+	generation, ctx, win := a.generation, a.ctx, a.win
+	go func() {
+		batch := make(map[string]metadata, 16)
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			out := batch
+			batch = make(map[string]metadata, 16)
+			win.Update(func() {
+				if a.generation != generation {
+					return
+				}
+				a.applyPhotoMetadataBatch(out)
+			})
+		}
+		for _, p := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if meta, err := readPhotoMetadata(p.Path, p.Ext); err == nil {
+				batch[p.Path] = meta
+				if len(batch) >= 16 {
+					flush()
+				}
+			}
+		}
+		if ctx.Err() == nil {
+			flush()
+		}
+	}()
 }
 
 // Called on the UI thread. Switching folders cancels earlier scans and
