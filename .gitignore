@@ -9,6 +9,8 @@ mygo-update.key
 update-keys/
 *.p12
 *.pfx
+*.keystore
+*.jks
 .env
 .env.*
 app/screenshots/raw.png

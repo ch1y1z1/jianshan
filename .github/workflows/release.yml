@@ -114,8 +114,35 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.1.12297006" >> "$GITHUB_ENV"
+      - name: Decode Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.MYGO_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo 'Missing repository secrets MYGO_ANDROID_KEYSTORE_BASE64 or MYGO_ANDROID_KEYSTORE_PASSWORD'
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > android-release.p12
+          keytool -list -keystore android-release.p12 -storetype PKCS12 -alias jianshan -storepass:env KEYSTORE_PASS > /dev/null
       - name: Build Android arm64 APK
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.MYGO_ANDROID_KEYSTORE_PASSWORD }}
         run: go tool mygo build -platform android/arm64
+      - name: Verify APK release signature
+        run: |
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          OUT="$("$APKSIGNER" verify --print-certs build/android/*.apk)"
+          printf '%s\n' "$OUT"
+          if ! printf '%s\n' "$OUT" | grep -qi "3de891fc923f48e1760a4f4c0eb66ba388e9ea400ea2deb3949f31355b263a8d"; then
+            echo 'APK signature SHA-256 does not match expected Jianshan release key'
+            exit 1
+          fi
+      - name: Clean up Android release keystore
+        if: always()
+        run: rm -f android-release.p12
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages-Android

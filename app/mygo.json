@@ -18,6 +18,8 @@
   },
   "android": {
     "minSdk": 26,
+    "keystore": "android-release.p12",
+    "keyAlias": "jianshan",
     "permissions": [
       "MANAGE_EXTERNAL_STORAGE",
       "READ_MEDIA_IMAGES",
