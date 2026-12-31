@@ -3,11 +3,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"time"
 
+	"github.com/ch1y1z1/jianshan/app/internal/storagevolumes"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/permissionflow"
 )
@@ -24,26 +28,50 @@ func platformDefaultBrowseRoot() string {
 	return "/storage/emulated/0"
 }
 
-func platformQuickFolders() []quickFolder {
-	root := platformDefaultBrowseRoot()
-	candidates := []quickFolder{
-		{Label: "相机 DCIM", Path: filepath.Join(root, "DCIM", "Camera")},
-		{Label: "DCIM", Path: filepath.Join(root, "DCIM")},
-		{Label: "图片 Pictures", Path: filepath.Join(root, "Pictures")},
-		{Label: "下载 Download", Path: filepath.Join(root, "Download")},
-		{Label: "文档 Documents", Path: filepath.Join(root, "Documents")},
-		{Label: "内部存储", Path: root},
-	}
-	var out []quickFolder
-	for _, c := range candidates {
-		if st, err := os.Stat(c.Path); err == nil && st.IsDir() {
-			out = append(out, c)
+func platformStorageVolumes() []storageVolume {
+	var primary []storageVolume
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if vols, err := storagevolumes.List(ctx); err == nil {
+		primary = make([]storageVolume, 0, len(vols))
+		for _, v := range vols {
+			primary = append(primary, storageVolume{
+				Path:      v.Path,
+				Label:     v.Label,
+				UUID:      v.UUID,
+				Primary:   v.Primary,
+				Removable: v.Removable,
+				ReadOnly:  v.ReadOnly,
+			})
 		}
 	}
-	if len(out) == 0 {
-		out = append(out, quickFolder{Label: "内部存储", Path: root})
+	var fallback []storageVolume
+	if data, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+		fallback = parseProcMountInfoVolumes(string(data))
 	}
-	return out
+	if len(fallback) == 0 {
+		if data, err := os.ReadFile("/proc/mounts"); err == nil {
+			fallback = parseProcMountsVolumes(string(data))
+		}
+	}
+	return mergeStorageVolumes(primary, fallback)
+}
+
+func platformQuickFolders(volumes []storageVolume) []quickFolder {
+	return buildAndroidQuickFolders(platformDefaultBrowseRoot(), volumes, isExistingDir)
+}
+
+func platformFallbackExportDir(baseDir string) string {
+	root := platformDefaultBrowseRoot()
+	clean := path.Clean(baseDir)
+	if isWithinSlashRoot(clean, root) {
+		return ""
+	}
+	name := path.Base(clean)
+	if name == "" || name == "." || name == "/" {
+		name = "external"
+	}
+	return filepath.Join(root, "Pictures", pickedExportDirName, name)
 }
 
 func platformCheckStoragePermission() (bool, error) {
@@ -66,7 +94,8 @@ func platformCleanupShareCache() {
 
 // Android's FileProvider in MyGo only exposes app files/cache/external-files
 // roots. Stage only the selected files to share inside cacheDir/share so
-// sharing photos from /storage/emulated/0 never throws IllegalArgumentException.
+// sharing photos from /storage/emulated/0 or external volumes never throws
+// IllegalArgumentException.
 func platformShareFiles(_ *mygo.Window, paths []string) error {
 	if len(paths) == 0 {
 		return nil

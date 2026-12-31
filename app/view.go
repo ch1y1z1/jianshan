@@ -872,6 +872,7 @@ func (a *app) folderBrowserSheet() {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16, 16), s.Gap(12)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text("选择照片文件夹").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.Grow(1))
+			ui.Button("刷新").Tooltip("刷新外置存储、读卡器与目录列表").OnClick(a.refreshFolderBrowser)
 			ui.Button("关闭").OnClick(func() { a.folderBrowserOpenSig.Set(false) })
 		})
 
@@ -884,29 +885,47 @@ func (a *app) folderBrowserSheet() {
 				s.BorderWidth(1),
 				s.BorderColor(s.Palette.Border),
 			).Children(func() {
-				ui.Text("需要「所有文件访问权限」才能直接读取平板照片目录（不复制原图占用缓存）").Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+				ui.Text("需要「所有文件访问权限」才能直接读取平板照片目录与外置读卡器（不复制原图占用缓存）").Style(s.FontSize(12), s.TextColor(s.Palette.Text))
 				ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
 					ui.PrimaryButton("去开启权限").OnClick(a.requestAllFilesAccess)
-					ui.Button("已开启，刷新").OnClick(a.refreshStoragePermission)
+					ui.Button("已开启，刷新").OnClick(a.refreshFolderBrowser)
 					ui.Button("改用系统选单张图").OnClick(a.openSystemFilesFallback)
 				})
 			})
 		})
 
-		quick := platformQuickFolders()
-		if len(quick) > 0 {
+		ui.Dynamic(func() {
+			quick := a.quickFoldersSig.Get()
+			if len(quick) == 0 {
+				return
+			}
 			ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
 				for _, q := range quick {
 					qf := q
-					ui.Button(qf.Label).Style(s.FontSize(12)).OnClick(func() {
+					btn := ui.Button(qf.Label).Style(s.FontSize(12))
+					if qf.External {
+						btn = btn.Style(
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Accent),
+							s.Background(s.Palette.Accent.Alpha(.12)),
+							s.TextColor(s.Palette.Accent),
+						)
+					}
+					btn.OnClick(func() {
 						a.browseFolder(qf.Path)
 					})
 				}
 			})
-		}
+		})
 
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-			iconButton("上一级目录", iconUp, nil).OnClick(a.browseParentFolder)
+			iconButton("上一级目录", iconUp, nil).
+				Disabled(func() bool {
+					cur := a.browseDirSig.Get()
+					vols := a.storageVolumesSig.Get()
+					return cur == "" || parentFolderFor(cur, isAndroid, platformDefaultBrowseRoot(), vols) == cur
+				}).
+				OnClick(a.browseParentFolder)
 			ui.Text(a.browseDirSig).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.MaxLines(1))
 			ui.PrimaryButton(func() string {
 				n := a.browsePhotoCountSig.Get()

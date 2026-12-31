@@ -21,7 +21,11 @@ func platformDefaultBrowseRoot() string {
 	return "/"
 }
 
-func platformQuickFolders() []quickFolder { return nil }
+func platformStorageVolumes() []storageVolume { return nil }
+
+func platformQuickFolders(_ []storageVolume) []quickFolder { return nil }
+
+func platformFallbackExportDir(_ string) string { return "" }
 
 func platformCheckStoragePermission() (bool, error) { return true, nil }
 

@@ -11,8 +11,9 @@ import (
 )
 
 type quickFolder struct {
-	Label string
-	Path  string
+	Label    string
+	Path     string
+	External bool
 }
 
 type folderEntry struct {
@@ -54,10 +55,13 @@ func (a *app) openFolderBrowser() {
 	if target == "" {
 		target = a.lastDir
 	}
+	if target != "" && !isExistingDir(target) {
+		target = ""
+	}
 	if target == "" {
 		root := platformDefaultBrowseRoot()
 		dcim := filepath.Join(root, "DCIM")
-		if st, err := os.Stat(dcim); err == nil && st.IsDir() {
+		if isExistingDir(dcim) {
 			target = dcim
 		} else {
 			target = root
@@ -65,6 +69,39 @@ func (a *app) openFolderBrowser() {
 	}
 	a.browseFolder(target)
 	a.refreshStoragePermission()
+	a.refreshStorageVolumes()
+}
+
+func (a *app) refreshStorageVolumes() {
+	win := a.win
+	run := func() {
+		vols := platformStorageVolumes()
+		quick := platformQuickFolders(vols)
+		apply := func() {
+			a.storageVolumesSig.Set(vols)
+			a.quickFoldersSig.Set(quick)
+		}
+		if win != nil {
+			win.Update(apply)
+		} else {
+			apply()
+		}
+	}
+	if win != nil {
+		go run()
+	} else {
+		run()
+	}
+}
+
+func (a *app) refreshFolderBrowser() {
+	a.refreshStoragePermission()
+	a.refreshStorageVolumes()
+	dir := a.browseDirSig.Peek()
+	if dir == "" || !isExistingDir(dir) {
+		dir = platformDefaultBrowseRoot()
+	}
+	a.browseFolder(dir)
 }
 
 func (a *app) refreshStoragePermission() {
@@ -78,6 +115,7 @@ func (a *app) refreshStoragePermission() {
 			}
 			a.storageGrantedSig.Set(granted)
 			if granted && a.folderBrowserOpenSig.Peek() {
+				a.refreshStorageVolumes()
 				if dir := a.browseDirSig.Peek(); dir != "" {
 					a.browseFolder(dir)
 				}
@@ -151,12 +189,8 @@ func (a *app) browseParentFolder() {
 	if cur == "" {
 		return
 	}
-	parent := filepath.Dir(cur)
-	root := platformDefaultBrowseRoot()
-	if isAndroid && !strings.HasPrefix(parent, root) && parent != root {
-		parent = root
-	}
-	if parent != cur {
+	parent := parentFolderFor(cur, isAndroid, platformDefaultBrowseRoot(), a.storageVolumesSig.Peek())
+	if parent != "" && parent != cur {
 		a.browseFolder(parent)
 	}
 }

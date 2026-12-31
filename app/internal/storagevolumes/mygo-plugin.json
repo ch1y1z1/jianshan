@@ -1,0 +1,9 @@
+{
+  "mobile": {
+    "id": "storagevolumes",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "StorageVolumesPlugin"
+    }
+  }
+}

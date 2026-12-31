@@ -51,6 +51,8 @@ type app struct {
 	pickedRevSig         *ui.Signal[uint64]
 	folderBrowserOpenSig *ui.Signal[bool]
 	storageGrantedSig    *ui.Signal[bool]
+	storageVolumesSig    *ui.Signal[[]storageVolume]
+	quickFoldersSig      *ui.Signal[[]quickFolder]
 	browseDirSig         *ui.Signal[string]
 	browseDirsSig        *ui.Signal[[]folderEntry]
 	browsePhotoCountSig  *ui.Signal[int]
@@ -112,6 +114,8 @@ func newApp() *app {
 		pickedRevSig:         ui.NewSignal(uint64(0)),
 		folderBrowserOpenSig: ui.NewSignal(false),
 		storageGrantedSig:    ui.NewSignal(!isAndroid),
+		storageVolumesSig:    ui.NewSignalFunc[[]storageVolume](nil, nil),
+		quickFoldersSig:      ui.NewSignalFunc[[]quickFolder](nil, nil),
 		browseDirSig:         ui.NewSignal(""),
 		browseDirsSig:        ui.NewSignalFunc[[]folderEntry](nil, nil),
 		browsePhotoCountSig:  ui.NewSignal(0),
@@ -136,6 +140,7 @@ func (a *app) setStatus(msg string, isErr bool) {
 func (a *app) onAppActivate() {
 	if isAndroid && a.folderBrowserOpenSig.Peek() {
 		a.refreshStoragePermission()
+		a.refreshStorageVolumes()
 	}
 }
 

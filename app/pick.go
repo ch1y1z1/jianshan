@@ -88,14 +88,19 @@ func (a *app) exportPickedAsync() {
 		baseDir = filepath.Dir(paths[0])
 	}
 	destDir := filepath.Join(baseDir, pickedExportDirName)
+	fallbackDir := platformFallbackExportDir(baseDir)
 	a.exportingSig.Set(true)
 	win := a.win
 	run := func() {
-		exported, err := exportFilesToDir(paths, destDir)
+		exported, usedDir, err := exportFilesWithFallback(paths, destDir, fallbackDir)
 		finish := func() {
 			a.exportingSig.Set(false)
 			if err != nil {
 				a.setStatus(fmt.Sprintf("导出失败：%v", err), true)
+				return
+			}
+			if usedDir != destDir {
+				a.setStatus(fmt.Sprintf("外置卷不可写，已导出 %d 张到 %s", exported, usedDir), false)
 				return
 			}
 			a.setStatus(fmt.Sprintf("已导出 %d 张到 %s/", exported, pickedExportDirName), false)
@@ -111,6 +116,19 @@ func (a *app) exportPickedAsync() {
 	} else {
 		run()
 	}
+}
+
+func exportFilesWithFallback(paths []string, destDir, fallbackDir string) (int, string, error) {
+	exported, err := exportFilesToDir(paths, destDir)
+	if err == nil {
+		return exported, destDir, nil
+	}
+	if exported == 0 && fallbackDir != "" && fallbackDir != destDir {
+		if fbExported, fbErr := exportFilesToDir(paths, fallbackDir); fbErr == nil {
+			return fbExported, fallbackDir, nil
+		}
+	}
+	return exported, destDir, err
 }
 
 func (a *app) shareTargetPhotos() {
