@@ -17,4 +17,8 @@ var (
 	iconMinus  = lineIcon(`<path d="M5 12h14"/>`)
 	iconPlus   = lineIcon(`<path d="M5 12h14m-7-7v14"/>`)
 	iconReset  = lineIcon(`<path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/>`)
+	iconPick   = lineIcon(`<path d="m5 12 5 5L20 7"/>`)
+	iconShare  = lineIcon(`<path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="m16 6-4-4-4 4"/><path d="M12 2v13"/>`)
+	iconExport = lineIcon(`<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>`)
+	iconUp     = lineIcon(`<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>`)
 )

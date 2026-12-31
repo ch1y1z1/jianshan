@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,10 +20,21 @@ func testPhoto(name, ext string, modified time.Time) photo {
 	}
 }
 
+func seedPhotos(a *app, items ...photo) {
+	a.photos = items
+	a.invalidatePhotos()
+	a.photosRevSig.Set(a.photosRevSig.Peek() + 1)
+	if len(items) > 0 {
+		a.selectedPathSig.Set(items[0].Path)
+	} else {
+		a.selectedPathSig.Set("")
+	}
+}
+
 func TestDefaultViewIsMinimalSingleImage(t *testing.T) {
 	a := newApp()
-	if a.mode != viewSingle || !a.infoOpen || a.toolsOpen || a.filterOpen {
-		t.Fatalf("default state = mode %v info=%v tools=%v filter=%v", a.mode, a.infoOpen, a.toolsOpen, a.filterOpen)
+	if a.modeSig.Peek() != viewSingle || !a.infoOpenSig.Peek() || a.toolsOpenSig.Peek() || a.filterOpenSig.Peek() {
+		t.Fatalf("default state = mode %v info=%v tools=%v filter=%v", a.modeSig.Peek(), a.infoOpenSig.Peek(), a.toolsOpenSig.Peek(), a.filterOpenSig.Peek())
 	}
 	tt := ui.NewTester(a.view, 900, 600)
 	if !tt.HasText("打开一个文件夹开始浏览") || !tt.HasText("照片信息") {
@@ -54,14 +67,13 @@ func TestUpdateCheckIsAvailableInsideTools(t *testing.T) {
 func TestGridSelectionAndArrowNavigation(t *testing.T) {
 	a := newApp()
 	now := time.Now()
-	a.photos = []photo{testPhoto("b.jpg", ".jpg", now), testPhoto("a.jpg", ".jpg", now.Add(-time.Hour))}
-	a.selected = 0
+	seedPhotos(a, testPhoto("b.jpg", ".jpg", now), testPhoto("a.jpg", ".jpg", now.Add(-time.Hour)))
 	tt := ui.NewTester(a.view, 900, 600)
 	if err := tt.Click("网格"); err != nil {
 		t.Fatal(err)
 	}
-	if a.mode != viewGrid || !tt.HasText("单图") {
-		t.Fatalf("grid toggle failed: mode=%v texts=%v", a.mode, tt.Texts())
+	if a.modeSig.Peek() != viewGrid || !tt.HasText("单图") {
+		t.Fatalf("grid toggle failed: mode=%v texts=%v", a.modeSig.Peek(), tt.Texts())
 	}
 	// Grid order is name ascending, so the first cell is a.jpg.
 	if err := tt.Click("a.jpg"); err != nil {
@@ -73,8 +85,8 @@ func TestGridSelectionAndArrowNavigation(t *testing.T) {
 	if err := tt.Click("单图"); err != nil {
 		t.Fatal(err)
 	}
-	if a.mode != viewSingle {
-		t.Fatalf("single toggle failed: mode=%v", a.mode)
+	if a.modeSig.Peek() != viewSingle {
+		t.Fatalf("single toggle failed: mode=%v", a.modeSig.Peek())
 	}
 	tt.Key(0, ui.KeyRight)
 	if got := a.selectedPath(); got != "/tmp/b.jpg" {
@@ -89,24 +101,25 @@ func TestGridSelectionAndArrowNavigation(t *testing.T) {
 func TestFilteringAndSort(t *testing.T) {
 	a := newApp()
 	now := time.Now()
-	a.photos = []photo{
+	seedPhotos(a,
 		testPhoto("z.raw", ".arw", now.Add(3*time.Hour)),
 		testPhoto("a.jpg", ".jpg", now.Add(time.Hour)),
 		testPhoto("b.png", ".png", now),
-	}
-	a.filter.Ext = ".jpg"
+	)
+	a.filterExtSig.Set(".jpg")
 	got := a.visiblePhotos()
 	if len(got) != 1 || got[0].Name != "a.jpg" {
 		t.Fatalf("extension filter = %+v", got)
 	}
-	a.filter = filterState{OnlyRaw: true}
+	a.resetFilters()
+	a.filterOnlyRawSig.Set(true)
 	got = a.visiblePhotos()
 	if len(got) != 1 || got[0].Name != "z.raw" {
 		t.Fatalf("raw filter = %+v", got)
 	}
-	a.filter = filterState{}
-	a.sort = sortModified
-	a.sortDescending = true
+	a.resetFilters()
+	a.sortSig.Set(sortModified)
+	a.sortDescSig.Set(true)
 	got = a.visiblePhotos()
 	if got[0].Name != "z.raw" || got[2].Name != "b.png" {
 		t.Fatalf("modified sort = %+v", got)
@@ -123,9 +136,10 @@ func TestJPEGMetadataWithoutExifKeepsUnknowns(t *testing.T) {
 func TestGridEnterOpensSelectionAndInfoFollows(t *testing.T) {
 	a := newApp()
 	now := time.Now()
-	a.photos = []photo{testPhoto("first.jpg", ".jpg", now), testPhoto("second.png", ".png", now)}
-	a.photos[1].Meta.ISO = "ISO 1600"
-	a.selected = 0
+	p1 := testPhoto("first.jpg", ".jpg", now)
+	p2 := testPhoto("second.png", ".png", now)
+	p2.Meta.ISO = "ISO 1600"
+	seedPhotos(a, p1, p2)
 	tt := ui.NewTester(a.view, 1000, 700)
 	if err := tt.Click("网格"); err != nil {
 		t.Fatal(err)
@@ -135,43 +149,43 @@ func TestGridEnterOpensSelectionAndInfoFollows(t *testing.T) {
 		t.Fatalf("grid arrows/info selected %s: %v", a.selectedPath(), tt.Texts())
 	}
 	tt.Key(0, ui.KeyEnter)
-	if a.mode != viewSingle || !tt.HasText("1600") {
+	if a.modeSig.Peek() != viewSingle || !tt.HasText("1600") {
 		t.Fatalf("Enter did not open selected photo")
 	}
 }
+
 func TestFilterSelectionAndEmptyRecovery(t *testing.T) {
 	a := newApp()
 	now := time.Now()
-	a.photos = []photo{testPhoto("first.jpg", ".jpg", now), testPhoto("second.png", ".png", now)}
-	a.selected = 0
+	seedPhotos(a, testPhoto("first.jpg", ".jpg", now), testPhoto("second.png", ".png", now))
 	tt := ui.NewTester(a.view, 1000, 700)
-	a.filter.Ext = ".png"
+	a.filterExtSig.Set(".png")
 	tt.Frame()
 	if a.selectedPath() != "/tmp/second.png" {
 		t.Fatalf("filter selected %q", a.selectedPath())
 	}
-	a.sortDescending = true
+	a.sortDescSig.Set(true)
 	tt.Frame()
 	if a.selectedPath() != "/tmp/second.png" {
 		t.Fatal("sorting changed selected file")
 	}
-	a.filter.Query = "no matches"
+	a.filterQuerySig.Set("no matches")
 	tt.Frame()
-	if a.selected != -1 || !tt.HasText("没有符合条件的照片") {
+	if a.selectedPath() != "" || !tt.HasText("没有符合条件的照片") {
 		t.Fatalf("empty state = %v", tt.Texts())
 	}
 	if err := tt.Click("清除筛选"); err != nil {
 		t.Fatal(err)
 	}
-	if a.selected < 0 || a.filter.active() {
+	if a.selectedPath() == "" || a.currentFilter().active() {
 		t.Fatal("empty recovery failed")
 	}
 }
+
 func TestMenusChangeRealOrderingAndSuffix(t *testing.T) {
 	a := newApp()
 	now := time.Now()
-	a.photos = []photo{testPhoto("p10.jpg", ".jpg", now), testPhoto("p2.png", ".png", now), testPhoto("p1.jpg", ".jpg", now)}
-	a.selected = 0
+	seedPhotos(a, testPhoto("p10.jpg", ".jpg", now), testPhoto("p2.png", ".png", now), testPhoto("p1.jpg", ".jpg", now))
 	tt := ui.NewTester(a.view, 1100, 700)
 	if got := a.visiblePhotos(); got[0].Name != "p1.jpg" || got[1].Name != "p2.png" {
 		t.Fatalf("natural sort %v", got)
@@ -194,16 +208,17 @@ func TestMenusChangeRealOrderingAndSuffix(t *testing.T) {
 	if err := tt.ChooseMenuItem("ISO"); err != nil {
 		t.Fatal(err)
 	}
-	if a.sort != sortISO {
+	if a.sortSig.Peek() != sortISO {
 		t.Fatal("sort menu did not update")
 	}
 }
+
 func TestMissingExifSortsLastBothDirections(t *testing.T) {
 	a := newApp()
-	a.photos = []photo{{Path: "a", Name: "a"}, {Path: "b", Name: "b", Meta: metadata{ISO: "ISO 400"}}, {Path: "c", Name: "c", Meta: metadata{ISO: "ISO 1600"}}}
-	a.sort = sortISO
+	seedPhotos(a, photo{Path: "a", Name: "a"}, photo{Path: "b", Name: "b", Meta: metadata{ISO: "ISO 400"}}, photo{Path: "c", Name: "c", Meta: metadata{ISO: "ISO 1600"}})
+	a.sortSig.Set(sortISO)
 	for _, descending := range []bool{false, true} {
-		a.sortDescending = descending
+		a.sortDescSig.Set(descending)
 		got := a.visiblePhotos()
 		if got[2].Path != "a" {
 			t.Fatalf("unknown metadata not last: %v", got)
@@ -213,16 +228,84 @@ func TestMissingExifSortsLastBothDirections(t *testing.T) {
 
 func TestTypingInFilterDoesNotInvokeViewShortcut(t *testing.T) {
 	a := newApp()
-	a.photos = []photo{testPhoto("g.jpg", ".jpg", time.Now())}
-	a.selected = 0
+	seedPhotos(a, testPhoto("g.jpg", ".jpg", time.Now()))
 	tt := ui.NewTester(a.view, 1100, 700)
 	for _, label := range []string{"工具", "筛选", "搜索文件名"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
 	}
-	tt.TypeKey(0, ui.KeyG, "g")
-	if a.mode != viewSingle || a.filter.Query != "g" {
-		t.Fatalf("typing invoked shortcut: mode %v query %q", a.mode, a.filter.Query)
+	tt.Type("g")
+	if a.modeSig.Peek() != viewSingle || a.filterQuerySig.Peek() != "g" {
+		t.Fatalf("typing invoked shortcut: mode %v query %q", a.modeSig.Peek(), a.filterQuerySig.Peek())
+	}
+}
+
+func TestPickFilterAndExport(t *testing.T) {
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "keep.jpg")
+	p2 := filepath.Join(dir, "skip.jpg")
+	if err := os.WriteFile(p1, []byte("jpg-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte("jpg-data-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newApp()
+	a.setPhotos(dir, []photo{
+		{Path: p1, Name: "keep.jpg", Ext: ".jpg"},
+		{Path: p2, Name: "skip.jpg", Ext: ".jpg"},
+	}, p1)
+	a.togglePickCurrent()
+	if !a.isPicked(p1) || a.pickedCount() != 1 {
+		t.Fatalf("pick failed: count=%d", a.pickedCount())
+	}
+	a.onlyPickedSig.Set(true)
+	got := a.visiblePhotos()
+	if len(got) != 1 || got[0].Path != p1 {
+		t.Fatalf("onlyPicked filter = %+v", got)
+	}
+	a.exportPickedAsync()
+	exported := filepath.Join(dir, pickedExportDirName, "keep.jpg")
+	data, err := os.ReadFile(exported)
+	if err != nil || string(data) != "jpg-data" {
+		t.Fatalf("exported = %q, err=%v", string(data), err)
+	}
+}
+
+func TestFolderBrowserDirectListingAndNarrowSheet(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "Album2")
+	sub10 := filepath.Join(root, "Album10")
+	hidden := filepath.Join(root, ".hidden")
+	for _, d := range []string{sub, sub10, hidden} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.nef"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b.jpg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subdirs, count, err := listSubdirsAndPhotoCount(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 || len(subdirs) != 2 || subdirs[0].Name != "Album2" || subdirs[1].Name != "Album10" {
+		t.Fatalf("subdirs=%+v count=%d", subdirs, count)
+	}
+
+	// Narrow portrait viewport opens info in a bottom sheet without crashing.
+	a := newApp()
+	seedPhotos(a, testPhoto("portrait.jpg", ".jpg", time.Now()))
+	a.infoOpenSig.Set(true)
+	tt := ui.NewTester(a.view, 540, 900)
+	if !tt.HasText("照片信息") || !tt.HasText("portrait.jpg") {
+		t.Fatalf("narrow sheet texts = %v", tt.Texts())
 	}
 }

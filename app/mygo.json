@@ -2,7 +2,7 @@
   "name": "见山",
   "identifier": "com.chiyizi.jianshan",
   "slug": "jianshan",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "out": "build",
   "macos": {
     "minimumSystemVersion": "13.0"
@@ -15,6 +15,19 @@
       "Viewer"
     ],
     "webview": false
+  },
+  "android": {
+    "minSdk": 26,
+    "permissions": [
+      "MANAGE_EXTERNAL_STORAGE",
+      "READ_MEDIA_IMAGES",
+      "READ_EXTERNAL_STORAGE"
+    ],
+    "splash": "#17191b",
+    "splashDark": "#17191b",
+    "abis": [
+      "arm64"
+    ]
   },
   "fileAssociations": [
     {

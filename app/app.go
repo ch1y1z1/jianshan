@@ -11,63 +11,157 @@ import (
 )
 
 type app struct {
-	win                             *mygo.Window
-	checkForUpdates                 func()
-	dir                             string
-	photos                          []photo
-	selected                        int
-	mode                            viewMode
-	infoOpen, toolsOpen, filterOpen bool
-	uiSettingsPath                  string
-	mainPercent                     float32
-	grid                            ui.GridState
-	gridSize                        float32
-	gridSelected                    int
-	focusGrid                       bool
-	viewer                          imageViewport
+	win             *mygo.Window
+	checkForUpdates func()
+	dir             string
+	lastDir         string
+	photos          []photo
+	uiSettingsPath  string
+	viewer          imageViewport
+	currentBitmap   *ui.Bitmap
+	gridEl          *ui.GridElement[photo, string]
 
-	filter                              filterState
-	sort                                sortMode
-	sortDescending                      bool
-	visible                             []photo
-	visibleValid                        bool
-	lastFilter                          filterState
-	lastSort                            sortMode
-	lastDescending                      bool
-	isoMinText, isoMaxText, filterError string
+	// Reactive UI signals for MyGo 1.0 retained UI.
+	dirSig               *ui.Signal[string]
+	photosRevSig         *ui.Signal[uint64]
+	selectedPathSig      *ui.Signal[string]
+	modeSig              *ui.Signal[viewMode]
+	infoOpenSig          *ui.Signal[bool]
+	toolsOpenSig         *ui.Signal[bool]
+	filterOpenSig        *ui.Signal[bool]
+	infoPercentSig       *ui.Signal[float32]
+	gridSizeSig          *ui.Signal[float32]
+	filterQuerySig       *ui.Signal[string]
+	filterExtSig         *ui.Signal[string]
+	filterOnlyRawSig     *ui.Signal[bool]
+	filterHasISOSig      *ui.Signal[bool]
+	onlyPickedSig        *ui.Signal[bool]
+	isoMinTextSig        *ui.Signal[string]
+	isoMaxTextSig        *ui.Signal[string]
+	sortSig              *ui.Signal[sortMode]
+	sortDescSig          *ui.Signal[bool]
+	loadingSig           *ui.Signal[bool]
+	exportingSig         *ui.Signal[bool]
+	statusSig            *ui.Signal[string]
+	statusErrorSig       *ui.Signal[bool]
+	themeModeSig         *ui.Signal[int] // 0 dark, 1 light, 2 system
+	imageRevSig          *ui.Signal[uint64]
+	viewportRevSig       *ui.Signal[uint64]
+	zoomEdgeSig          *ui.Signal[int]
+	pickedRevSig         *ui.Signal[uint64]
+	folderBrowserOpenSig *ui.Signal[bool]
+	storageGrantedSig    *ui.Signal[bool]
+	browseDirSig         *ui.Signal[string]
+	browseDirsSig        *ui.Signal[[]folderEntry]
+	browsePhotoCountSig  *ui.Signal[int]
+	browseLoadingSig     *ui.Signal[bool]
+	browseErrSig         *ui.Signal[string]
 
-	loading, dialogOpen bool
-	status              string
-	themeMode           int // 0 dark, 1 light, 2 system
-	generation          uint64
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	jobs                chan previewJob
-	urgentJobs          chan previewJob
-	preloadJobs         chan previewJob
-	images              map[imageKey]*imageEntry
-	cacheClock          uint64
+	// Picked photo paths for culling / export / share.
+	picked map[string]bool
+
+	// Visible list cache keyed on filter/sort/photos/picked state.
+	visible        []photo
+	visibleValid   bool
+	lastPhotosRev  uint64
+	lastPickedRev  uint64
+	lastFilter     filterState
+	lastSort       sortMode
+	lastDescending bool
+
+	dialogOpen  bool
+	generation  uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+	jobs        chan previewJob
+	urgentJobs  chan previewJob
+	preloadJobs chan previewJob
+	images      map[imageKey]*imageEntry
+	cacheClock  uint64
 }
 
 func newApp() *app {
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &app{selected: -1, gridSelected: -1, mode: viewSingle, infoOpen: true, mainPercent: 77, gridSize: defaultGridSize, ctx: ctx, cancel: cancel, jobs: make(chan previewJob, 64), urgentJobs: make(chan previewJob, 16), preloadJobs: make(chan previewJob, 32), images: make(map[imageKey]*imageEntry)}
-	a.grid.Selected = &a.gridSelected
-	a.grid.Label = func(i int) string {
-		items := a.visiblePhotos()
-		if i < 0 || i >= len(items) {
-			return ""
-		}
-		return items[i].Name
-	}
-	a.grid.Key = func(i int) any {
-		items := a.visiblePhotos()
-		if i < 0 || i >= len(items) {
-			return i
-		}
-		return items[i].Path
+	a := &app{
+		dirSig:               ui.NewSignal(""),
+		photosRevSig:         ui.NewSignal(uint64(0)),
+		selectedPathSig:      ui.NewSignal(""),
+		modeSig:              ui.NewSignal(viewSingle),
+		infoOpenSig:          ui.NewSignal(platformDefaultInfoOpen()),
+		toolsOpenSig:         ui.NewSignal(false),
+		filterOpenSig:        ui.NewSignal(false),
+		infoPercentSig:       ui.NewSignal(float32(23)),
+		gridSizeSig:          ui.NewSignal(defaultGridSize),
+		filterQuerySig:       ui.NewSignal(""),
+		filterExtSig:         ui.NewSignal(""),
+		filterOnlyRawSig:     ui.NewSignal(false),
+		filterHasISOSig:      ui.NewSignal(false),
+		onlyPickedSig:        ui.NewSignal(false),
+		isoMinTextSig:        ui.NewSignal(""),
+		isoMaxTextSig:        ui.NewSignal(""),
+		sortSig:              ui.NewSignal(sortName),
+		sortDescSig:          ui.NewSignal(false),
+		loadingSig:           ui.NewSignal(false),
+		exportingSig:         ui.NewSignal(false),
+		statusSig:            ui.NewSignal(""),
+		statusErrorSig:       ui.NewSignal(true),
+		themeModeSig:         ui.NewSignal(0),
+		imageRevSig:          ui.NewSignal(uint64(0)),
+		viewportRevSig:       ui.NewSignal(uint64(0)),
+		zoomEdgeSig:          ui.NewSignal(0),
+		pickedRevSig:         ui.NewSignal(uint64(0)),
+		folderBrowserOpenSig: ui.NewSignal(false),
+		storageGrantedSig:    ui.NewSignal(!isAndroid),
+		browseDirSig:         ui.NewSignal(""),
+		browseDirsSig:        ui.NewSignalFunc[[]folderEntry](nil, nil),
+		browsePhotoCountSig:  ui.NewSignal(0),
+		browseLoadingSig:     ui.NewSignal(false),
+		browseErrSig:         ui.NewSignal(""),
+		picked:               make(map[string]bool),
+		ctx:                  ctx,
+		cancel:               cancel,
+		jobs:                 make(chan previewJob, 64),
+		urgentJobs:           make(chan previewJob, 16),
+		preloadJobs:          make(chan previewJob, 32),
+		images:               make(map[imageKey]*imageEntry),
 	}
 	return a
+}
+
+func (a *app) setStatus(msg string, isErr bool) {
+	a.statusErrorSig.Set(isErr)
+	a.statusSig.Set(msg)
+}
+
+func (a *app) onAppActivate() {
+	if isAndroid && a.folderBrowserOpenSig.Peek() {
+		a.refreshStoragePermission()
+	}
+}
+
+func (a *app) setPhotos(dir string, photos []photo, selectedPath string) {
+	a.dir = dir
+	if dir != "" {
+		a.lastDir = dir
+		a.saveUISettings()
+	}
+	a.photos = photos
+	clear(a.picked)
+	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
+	a.dirSig.Set(dir)
+	a.resetFilters()
+	a.invalidatePhotos()
+	a.photosRevSig.Set(a.photosRevSig.Peek() + 1)
+	items := a.visiblePhotos()
+	a.selectVisible(items, 0)
+	if selectedPath != "" {
+		for i := range items {
+			if items[i].Path == selectedPath {
+				a.selectVisible(items, i)
+				break
+			}
+		}
+	}
 }
 
 // Called on the UI thread. Switching folders cancels earlier scans and
@@ -81,8 +175,11 @@ func (a *app) loadFolderAsync(path string) {
 	a.generation++
 	generation, ctx, win := a.generation, a.ctx, a.win
 	a.images = make(map[imageKey]*imageEntry)
-	a.viewer = imageViewport{}
-	a.loading, a.status = true, ""
+	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
+	a.viewer.reset()
+	a.viewer.path = ""
+	a.loadingSig.Set(true)
+	a.statusSig.Set("")
 	go func() {
 		dir, selectedPath := path, ""
 		st, err := os.Stat(path)
@@ -100,29 +197,23 @@ func (a *app) loadFolderAsync(path string) {
 			if a.generation != generation {
 				return
 			}
-			a.loading = false
+			a.loadingSig.Set(false)
 			if err != nil {
-				a.status = fmt.Sprintf("无法打开文件夹：%v", err)
+				a.setStatus(fmt.Sprintf("无法打开文件夹：%v", err), true)
 				return
 			}
-			a.dir, a.photos, a.selected = dir, photos, -1
-			a.resetFilters()
-			a.invalidatePhotos()
-			a.grid = ui.GridState{Selected: &a.gridSelected, Label: a.grid.Label, Key: a.grid.Key}
-			items := a.visiblePhotos()
-			a.selectVisible(items, 0)
-			for i := range items {
-				if items[i].Path == selectedPath {
-					a.selectVisible(items, i)
-					break
-				}
-			}
-			a.mode = viewSingle
+			a.setPhotos(dir, photos, selectedPath)
+			a.modeSig.Set(viewSingle)
 			win.SetTitle("见山 · " + a.updateFolderLabel())
 		})
 	}()
 }
+
 func (a *app) openFolder() {
+	if isAndroid {
+		a.openFolderBrowser()
+		return
+	}
 	if a.dialogOpen || a.win == nil {
 		return
 	}
@@ -133,7 +224,7 @@ func (a *app) openFolder() {
 		win.Update(func() {
 			a.dialogOpen = false
 			if err != nil {
-				a.status = fmt.Sprintf("无法打开选择窗口：%v", err)
+				a.setStatus(fmt.Sprintf("无法打开选择窗口：%v", err), true)
 				return
 			}
 			if len(paths) > 0 {
@@ -142,24 +233,31 @@ func (a *app) openFolder() {
 		})
 	}()
 }
+
 func (a *app) toggleGrid() {
-	if a.mode == viewGrid {
+	if a.modeSig.Peek() == viewGrid {
 		a.cancelPendingThumbnails()
-	}
-	a.viewer.reset()
-	if a.mode == viewGrid {
-		a.mode = viewSingle
+		a.viewer.reset()
+		a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
+		a.modeSig.Set(viewSingle)
 		return
 	}
-	a.mode = viewGrid
+	a.viewer.reset()
+	a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
+	a.modeSig.Set(viewGrid)
 	a.reconcileSelection()
-	a.focusGrid = true
-	a.grid.ScrollIntoView(max(a.gridSelected, 0))
 }
+
 func (a *app) resetFilters() {
-	a.filter = filterState{}
-	a.isoMinText, a.isoMaxText, a.filterError = "", "", ""
-	a.filterOpen = false
+	a.filterQuerySig.Set("")
+	a.filterExtSig.Set("")
+	a.filterOnlyRawSig.Set(false)
+	a.filterHasISOSig.Set(false)
+	a.onlyPickedSig.Set(false)
+	a.isoMinTextSig.Set("")
+	a.isoMaxTextSig.Set("")
+	a.filterOpenSig.Set(false)
 }
-func (a *app) chooseSort(s sortMode) { a.sort = s }
-func (a *app) toggleSortDescending() { a.sortDescending = !a.sortDescending }
+
+func (a *app) chooseSort(s sortMode) { a.sortSig.Set(s) }
+func (a *app) toggleSortDescending() { a.sortDescSig.Set(!a.sortDescSig.Peek()) }

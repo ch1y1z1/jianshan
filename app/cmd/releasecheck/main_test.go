@@ -120,9 +120,19 @@ func TestAggregateChecksumsAndDuplicateScripts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	androidDir := filepath.Join(root, "android")
+	if err := os.Mkdir(androidDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(androidDir, "photos-0.1.0.apk"), []byte("apk-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := validateArtifacts(c, root, "darwin-arm64")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if files["photos-0.1.0.apk"] == "" {
+		t.Fatal("android apk was not collected")
 	}
 	stage := filepath.Join(t.TempDir(), "assets")
 	if err := stageArtifacts(files, stage); err != nil {

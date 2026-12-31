@@ -8,8 +8,9 @@ import (
 )
 
 type uiSettings struct {
-	InfoOpen  bool `json:"infoOpen"`
-	ToolsOpen bool `json:"toolsOpen"`
+	InfoOpen  bool   `json:"infoOpen"`
+	ToolsOpen bool   `json:"toolsOpen"`
+	LastDir   string `json:"lastDir,omitempty"`
 }
 
 func (a *app) loadUISettings(path string) {
@@ -22,19 +23,25 @@ func (a *app) loadUISettings(path string) {
 		log.Printf("无法读取界面设置：%v", err)
 		return
 	}
-	settings := uiSettings{InfoOpen: a.infoOpen, ToolsOpen: a.toolsOpen}
+	settings := uiSettings{InfoOpen: a.infoOpenSig.Peek(), ToolsOpen: a.toolsOpenSig.Peek(), LastDir: a.lastDir}
 	if err := json.Unmarshal(data, &settings); err != nil {
 		log.Printf("无法解析界面设置：%v", err)
 		return
 	}
-	a.infoOpen, a.toolsOpen = settings.InfoOpen, settings.ToolsOpen
+	a.infoOpenSig.Set(settings.InfoOpen)
+	a.toolsOpenSig.Set(settings.ToolsOpen)
+	a.lastDir = settings.LastDir
 }
 
 func (a *app) saveUISettings() {
 	if a.uiSettingsPath == "" {
 		return
 	}
-	data, err := json.MarshalIndent(uiSettings{InfoOpen: a.infoOpen, ToolsOpen: a.toolsOpen}, "", "  ")
+	data, err := json.MarshalIndent(uiSettings{
+		InfoOpen:  a.infoOpenSig.Peek(),
+		ToolsOpen: a.toolsOpenSig.Peek(),
+		LastDir:   a.lastDir,
+	}, "", "  ")
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(a.uiSettingsPath), 0o755)
 	}
@@ -53,13 +60,13 @@ func (a *app) saveUISettings() {
 }
 
 func (a *app) toggleInfo() {
-	a.infoOpen = !a.infoOpen
+	a.infoOpenSig.Set(!a.infoOpenSig.Peek())
 	a.saveUISettings()
 }
 
 func (a *app) setToolsOpen(open bool) {
-	if a.toolsOpen != open {
-		a.toolsOpen = open
+	if a.toolsOpenSig.Peek() != open {
+		a.toolsOpenSig.Set(open)
 		a.saveUISettings()
 	}
 }

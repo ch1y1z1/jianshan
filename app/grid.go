@@ -15,31 +15,24 @@ const (
 
 func (a *app) resizeThumbnails(size float32) {
 	if !math.IsNaN(float64(size)) {
-		a.gridSize = max(minGridSize, min(maxGridSize, size))
+		a.gridSizeSig.Set(max(minGridSize, min(maxGridSize, size)))
 	}
 }
 
-func (a *app) resetThumbnails() { a.gridSize = defaultGridSize }
+func (a *app) resetThumbnails() { a.gridSizeSig.Set(defaultGridSize) }
 
-func (a *app) gridInput(ev ui.InputEvent) bool {
-	if ev.Mods&ui.Ctrl == 0 {
+func (a *app) gridScroll(ev ui.ScrollEvent) bool {
+	if ev.Mods&ui.Ctrl == 0 || ev.DY == 0 {
 		return false
 	}
-	switch ev.Kind {
-	case ui.InputScroll:
-		if ev.DY == 0 {
-			return false
-		}
-		if !ev.Momentum {
-			a.resizeThumbnails(a.gridSize * float32(math.Exp(float64(max(-200, min(200, -ev.DY)))*.004)))
-		}
-		return true
-	case ui.InputZoom:
-		// Windows touchpads may report Control-scroll as a zoom event.
-		if ev.Scale > 0 {
-			a.resizeThumbnails(a.gridSize * ev.Scale)
-		}
-		return true
+	if !ev.Momentum {
+		a.resizeThumbnails(a.gridSizeSig.Peek() * float32(math.Exp(float64(max(-200, min(200, -ev.DY)))*.004)))
 	}
-	return false
+	return true
+}
+
+func (a *app) gridPinch(p ui.Pinch) {
+	if p.Scale > 0 {
+		a.resizeThumbnails(a.gridSizeSig.Peek() * p.Scale)
+	}
 }

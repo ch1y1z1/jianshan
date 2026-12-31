@@ -24,7 +24,7 @@ func TestFilterRefreshKeepsReadyCacheAndCancelsOldQueue(t *testing.T) {
 	a.images[imageKey{path: "keep.jpg", large: true}] = pending
 	a.images[imageKey{path: "drop.png"}] = &imageEntry{}
 	a.jobs <- previewJob{ctx: ctx, entry: pending}
-	a.filter.Ext = ".jpg"
+	a.filterExtSig.Set(".jpg")
 	a.visiblePhotos()
 	if ctx.Err() == nil || len(a.jobs) != 0 {
 		t.Fatal("old decoding work was not canceled and drained")
@@ -32,10 +32,17 @@ func TestFilterRefreshKeepsReadyCacheAndCancelsOldQueue(t *testing.T) {
 	if len(a.images) != 1 || a.images[imageKey{path: "keep.jpg"}] != ready {
 		t.Fatal("filter discarded usable cache or kept excluded images")
 	}
-	a.sortDescending = true
+	a.sortDescSig.Set(true)
 	a.visiblePhotos()
 	if a.images[imageKey{path: "keep.jpg"}] != ready {
 		t.Fatal("sorting discarded reusable image data")
+	}
+	// Memory warning drops off-screen cached bitmaps while retaining current photo.
+	a.selectedPathSig.Set("keep.jpg")
+	a.images[imageKey{path: "other.jpg", large: true}] = &imageEntry{bytes: 16 << 20}
+	a.handleMemoryWarning()
+	if a.images[imageKey{path: "other.jpg", large: true}] != nil || a.images[imageKey{path: "keep.jpg"}] != ready {
+		t.Fatal("memory warning did not drop off-screen cache cleanly")
 	}
 }
 

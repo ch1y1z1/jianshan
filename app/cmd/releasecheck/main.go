@@ -98,7 +98,7 @@ func collect(root string) (map[string]string, error) {
 		if name == "SHA256SUMS" {
 			return nil
 		}
-		allowed := strings.HasSuffix(name, ".dmg") || strings.HasSuffix(name, ".exe") || strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".delta") || strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json") || name == "install.sh" || name == "install.ps1"
+		allowed := strings.HasSuffix(name, ".dmg") || strings.HasSuffix(name, ".exe") || strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".apk") || strings.HasSuffix(name, ".delta") || strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json") || name == "install.sh" || name == "install.ps1"
 		if !allowed {
 			return nil
 		}

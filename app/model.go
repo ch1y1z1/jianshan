@@ -56,15 +56,16 @@ func (p photo) isRaw() bool       { return rawExtensions[p.Ext] }
 func (p photo) typeLabel() string { return strings.TrimPrefix(strings.ToUpper(p.Ext), ".") }
 
 type filterState struct {
-	Query, Ext      string
-	MinISO, MaxISO  int
-	HasISO, OnlyRaw bool
+	Query, Ext                  string
+	MinISO, MaxISO              int
+	HasISO, OnlyRaw, OnlyPicked bool
 }
 
 func (f filterState) active() bool {
-	return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw
+	return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw || f.OnlyPicked
 }
-func (f filterState) matches(p photo) bool {
+
+func (f filterState) matches(p photo, picked map[string]bool) bool {
 	q := strings.ToLower(strings.TrimSpace(f.Query))
 	if q != "" && !strings.Contains(strings.ToLower(p.Name), q) {
 		return false
@@ -73,6 +74,9 @@ func (f filterState) matches(p photo) bool {
 		return false
 	}
 	if f.OnlyRaw && !p.isRaw() {
+		return false
+	}
+	if f.OnlyPicked && !picked[p.Path] {
 		return false
 	}
 	if f.HasISO {
@@ -84,22 +88,90 @@ func (f filterState) matches(p photo) bool {
 	return true
 }
 
+type isoRange struct {
+	minISO int
+	maxISO int
+	err    string
+}
+
+func parseISORange(minText, maxText string) isoRange {
+	minISO, minErr := strconv.Atoi(strings.TrimSpace(minText))
+	maxISO, maxErr := strconv.Atoi(strings.TrimSpace(maxText))
+	if strings.TrimSpace(minText) == "" {
+		minISO, minErr = 0, nil
+	}
+	if strings.TrimSpace(maxText) == "" {
+		maxISO, maxErr = 0, nil
+	}
+	if minErr != nil || maxErr != nil || minISO < 0 || maxISO < 0 || maxISO > 0 && minISO > maxISO {
+		return isoRange{err: "请输入有效的 ISO 范围"}
+	}
+	return isoRange{minISO: minISO, maxISO: maxISO}
+}
+
+func (a *app) currentFilter() filterState {
+	iso := parseISORange(a.isoMinTextSig.Peek(), a.isoMaxTextSig.Peek())
+	return filterState{
+		Query:      a.filterQuerySig.Peek(),
+		Ext:        a.filterExtSig.Peek(),
+		MinISO:     iso.minISO,
+		MaxISO:     iso.maxISO,
+		HasISO:     a.filterHasISOSig.Peek(),
+		OnlyRaw:    a.filterOnlyRawSig.Peek(),
+		OnlyPicked: a.onlyPickedSig.Peek(),
+	}
+}
+
+func (a *app) trackFilter() filterState {
+	iso := parseISORange(a.isoMinTextSig.Get(), a.isoMaxTextSig.Get())
+	return filterState{
+		Query:      a.filterQuerySig.Get(),
+		Ext:        a.filterExtSig.Get(),
+		MinISO:     iso.minISO,
+		MaxISO:     iso.maxISO,
+		HasISO:     a.filterHasISOSig.Get(),
+		OnlyRaw:    a.filterOnlyRawSig.Get(),
+		OnlyPicked: a.onlyPickedSig.Get(),
+	}
+}
+
+// visiblePhotosTracked subscribes reactive readers to folder, filter, sort,
+// and pick changes, returning the filtered and sorted photo list.
+func (a *app) visiblePhotosTracked() []photo {
+	photosRev := a.photosRevSig.Get()
+	f := a.trackFilter()
+	s := a.sortSig.Get()
+	desc := a.sortDescSig.Get()
+	pickedRev := a.lastPickedRev
+	if f.OnlyPicked {
+		pickedRev = a.pickedRevSig.Get()
+	}
+	return a.computeVisible(photosRev, pickedRev, f, s, desc)
+}
+
 // Results are rebuilt once when the folder, filter or ordering changes, not
 // once per visible GridView cell. Selection stays anchored to the file path.
 func (a *app) visiblePhotos() []photo {
-	if a.visibleValid && a.lastFilter == a.filter && a.lastSort == a.sort && a.lastDescending == a.sortDescending {
+	f := a.currentFilter()
+	return a.computeVisible(a.photosRevSig.Peek(), a.pickedRevSig.Peek(), f, a.sortSig.Peek(), a.sortDescSig.Peek())
+}
+
+func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortMode, desc bool) []photo {
+	pickedChanged := f.OnlyPicked && a.lastPickedRev != pickedRev
+	if a.visibleValid && a.lastPhotosRev == photosRev && !pickedChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc {
 		return a.visible
 	}
 	out := make([]photo, 0, len(a.photos))
 	for _, p := range a.photos {
-		if a.filter.matches(p) {
+		if f.matches(p, a.picked) {
 			out = append(out, p)
 		}
 	}
-	a.sortPhotos(out)
+	a.sortPhotosWith(out, s, desc)
 	a.pruneImageCache(out)
 	a.visible, a.visibleValid = out, true
-	a.lastFilter, a.lastSort, a.lastDescending = a.filter, a.sort, a.sortDescending
+	a.lastPhotosRev, a.lastPickedRev = photosRev, pickedRev
+	a.lastFilter, a.lastSort, a.lastDescending = f, s, desc
 	return out
 }
 
@@ -178,13 +250,14 @@ preload:
 		}
 	}
 }
+
 func (a *app) invalidatePhotos() { a.visibleValid = false }
 
-func (a *app) sortPhotos(items []photo) {
+func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
 	slices.SortStableFunc(items, func(x, y photo) int {
 		n := 0
 		// Missing EXIF values stay at the end in both directions.
-		switch a.sort {
+		switch sort {
 		case sortCaptured:
 			if x.Meta.Captured.IsZero() != y.Meta.Captured.IsZero() {
 				if x.Meta.Captured.IsZero() {
@@ -208,7 +281,7 @@ func (a *app) sortPhotos(items []photo) {
 			}
 			n = naturalCompare(x.Meta.Camera, y.Meta.Camera)
 		case sortPixels, sortISO, sortAperture, sortShutter, sortFocal:
-			xv, yv := sortValue(x, a.sort), sortValue(y, a.sort)
+			xv, yv := sortValue(x, sort), sortValue(y, sort)
 			if (xv == 0) != (yv == 0) {
 				if xv == 0 {
 					return 1
@@ -225,12 +298,13 @@ func (a *app) sortPhotos(items []photo) {
 		if n == 0 {
 			n = strings.Compare(x.Path, y.Path)
 		}
-		if a.sortDescending {
+		if descending {
 			return -n
 		}
 		return n
 	})
 }
+
 func sortValue(p photo, s sortMode) float64 {
 	switch s {
 	case sortPixels:
@@ -294,16 +368,15 @@ func naturalCompare(x, y string) int {
 	}
 	return strings.Compare(x, y)
 }
+
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 func (a *app) selectedPath() string {
-	if a.selected >= 0 && a.selected < len(a.photos) {
-		return a.photos[a.selected].Path
-	}
-	return ""
+	return a.selectedPathSig.Peek()
 }
+
 func (a *app) currentVisibleIndex(items []photo) int {
-	path := a.selectedPath()
+	path := a.selectedPathSig.Peek()
 	for i, p := range items {
 		if p.Path == path {
 			return i
@@ -311,43 +384,75 @@ func (a *app) currentVisibleIndex(items []photo) int {
 	}
 	return -1
 }
+
+func (a *app) currentVisibleIndexTracked(items []photo) int {
+	path := a.selectedPathSig.Get()
+	for i, p := range items {
+		if p.Path == path {
+			return i
+		}
+	}
+	return -1
+}
+
 func (a *app) selectVisible(items []photo, n int) {
 	if len(items) == 0 {
-		a.selected, a.gridSelected = -1, -1
+		a.selectedPathSig.Set("")
+		a.zoomEdgeSig.Set(0)
 		return
 	}
 	n = max(0, min(n, len(items)-1))
-	path := items[n].Path
-	for i := range a.photos {
-		if a.photos[i].Path == path {
-			a.selected, a.gridSelected = i, n
-			return
-		}
-	}
+	a.selectedPathSig.Set(items[n].Path)
+	a.zoomEdgeSig.Set(0)
 }
+
 func (a *app) reconcileSelection() {
 	items := a.visiblePhotos()
 	n := a.currentVisibleIndex(items)
 	if n < 0 {
 		a.selectVisible(items, 0)
-	} else {
-		a.gridSelected = n
 	}
 }
+
 func (a *app) selectRelative(delta int) {
 	items := a.visiblePhotos()
+	if len(items) == 0 {
+		return
+	}
 	n := a.currentVisibleIndex(items)
 	if n < 0 {
 		n = 0
 	}
 	a.selectVisible(items, n+delta)
 }
+
 func (a *app) selectedPhoto() (photo, bool) {
-	if a.selected < 0 || a.selected >= len(a.photos) {
+	path := a.selectedPathSig.Peek()
+	if path == "" {
 		return photo{}, false
 	}
-	return a.photos[a.selected], true
+	for _, p := range a.photos {
+		if p.Path == path {
+			return p, true
+		}
+	}
+	return photo{}, false
 }
+
+func (a *app) selectedPhotoTracked() (photo, bool) {
+	_ = a.photosRevSig.Get()
+	path := a.selectedPathSig.Get()
+	if path == "" {
+		return photo{}, false
+	}
+	for _, p := range a.photos {
+		if p.Path == path {
+			return p, true
+		}
+	}
+	return photo{}, false
+}
+
 func (a *app) extensionOptions() []string {
 	seen := map[string]bool{}
 	for _, p := range a.photos {
@@ -360,12 +465,23 @@ func (a *app) extensionOptions() []string {
 	slices.Sort(out)
 	return out
 }
+
 func (a *app) updateFolderLabel() string {
-	if a.dir == "" {
+	dir := a.dirSig.Peek()
+	if dir == "" {
 		return "打开文件夹"
 	}
-	return filepath.Base(a.dir)
+	return filepath.Base(dir)
 }
+
+func (a *app) updateFolderLabelTracked() string {
+	dir := a.dirSig.Get()
+	if dir == "" {
+		return "打开文件夹"
+	}
+	return filepath.Base(dir)
+}
+
 func parseISO(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(strings.ToUpper(s), "ISO")))
 	return n

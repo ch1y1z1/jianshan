@@ -18,9 +18,7 @@ import (
 const (
 	thumbnailEdge   = 420
 	previewEdge     = 4096
-	maxPreviewEdge  = 8192
 	thumbnailBudget = 64 << 20
-	previewBudget   = 192 << 20
 )
 
 type imageKey struct {
@@ -70,7 +68,7 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	if len(requestedEdge) > 0 && requestedEdge[0] > 0 {
 		edge = requestedEdge[0]
 	}
-	edge = imageEdgeBucket(edge)
+	edge = min(imageEdgeBucket(edge), platformMaxPreviewEdge())
 	key := imageKey{path: p.Path, large: large, edge: edge}
 	a.cacheClock++
 	if e := a.images[key]; e != nil {
@@ -122,6 +120,7 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	}
 	return nil, nil, true
 }
+
 func (a *app) previewQueue(large, urgent, background bool) chan previewJob {
 	if urgent {
 		return a.urgentJobs
@@ -142,6 +141,34 @@ func (a *app) cancelStalePreloads(keep map[string]bool, currentPath string) {
 			}
 			delete(a.images, key)
 		}
+	}
+}
+
+// handleMemoryWarning drops off-screen cached bitmaps and cancels background
+// preloads when the OS (especially Android) reports memory pressure.
+func (a *app) handleMemoryWarning() {
+	current := a.selectedPathSig.Peek()
+	dropped := false
+	for key, entry := range a.images {
+		if entry.pending && entry.background {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+			delete(a.images, key)
+			dropped = true
+			continue
+		}
+		if key.path != current {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+			delete(a.images, key)
+			dropped = true
+		}
+	}
+	a.drainPreviewQueues()
+	if dropped {
+		a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	}
 }
 
@@ -265,12 +292,14 @@ func (a *app) processPreviewJob(job previewJob) {
 		}
 		job.entry.bitmap, job.entry.err, job.entry.pending, job.entry.bytes = bitmap, err, false, size
 		a.trimImages(job.key.large, job.key)
+		a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	})
 }
+
 func (a *app) trimImages(large bool, keep imageKey) {
 	budget := int64(thumbnailBudget)
 	if large {
-		budget = previewBudget
+		budget = platformPreviewBudget()
 	}
 	var total int64
 	for k, e := range a.images {
@@ -373,6 +402,7 @@ func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
 	}
 	return jpegn.Decode(bytes.NewReader(data), &jpegn.Options{ScaleDenom: denom, UpsampleMethod: method})
 }
+
 func readEncoded(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {

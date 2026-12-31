@@ -1,15 +1,16 @@
+//go:build !android
+
 package main
 
 import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
-	"github.com/egoist/mygo/plugins/updater/native"
 )
 
 func (a *app) useUpdater() {
 	// Background checks default to once a day. Downloading and installing
 	// remain a user choice in the native update window.
-	mygo.Use(native.New(updater.Options{Language: "zh-Hans"}))
+	mygo.Use(updater.New(updater.Options{Language: "zh-Hans"}))
 	a.checkForUpdates = updater.CheckForUpdates
 }
 
