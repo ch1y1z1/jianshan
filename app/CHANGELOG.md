@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.1.13
+
+- 修复 Android 发布作业中 `sdkmanager` 安装步骤，改为直接使用 Runner 预装 Android SDK 工具链构建 `arm64` APK。
+
 ## 0.1.12
 
 - 升级至 MyGo 1.0 信号式原生 UI 引擎，新增 Android（`arm64-v8a`）平板适配与 APK 发布构建。
