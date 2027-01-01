@@ -10,16 +10,33 @@ import (
 	"os"
 )
 
+type jpegThumbnail struct {
+	data            []byte
+	ifd1Orientation int
+	parentMeta      metadata
+}
+
 // readJPEGThumbnail reads the JPEG thumbnail stored in an EXIF IFD1. It only
 // reads an early prefix because EXIF metadata and its thumbnail precede the
 // main image scan in normal camera JPEGs.
 func readJPEGThumbnail(ctx context.Context, path string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
+	thumb, err := readJPEGThumbnailWithMeta(ctx, path)
+	if err != nil {
 		return nil, err
+	}
+	return thumb.data, nil
+}
+
+// readJPEGThumbnailWithMeta reads the EXIF IFD1 thumbnail together with the
+// parent JPEG's EXIF metadata (including IFD0 Orientation) from the same
+// bounded prefix read so portrait thumbnails orient correctly without extra I/O.
+func readJPEGThumbnailWithMeta(ctx context.Context, path string) (jpegThumbnail, error) {
+	if err := ctx.Err(); err != nil {
+		return jpegThumbnail{}, err
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return jpegThumbnail{}, err
 	}
 	defer f.Close()
 	// Keep this a small prefix read: JPEG APP1 EXIF segments are capped at
@@ -27,14 +44,22 @@ func readJPEGThumbnail(ctx context.Context, path string) ([]byte, error) {
 	// APP headers without pulling megabytes over USB OTG.
 	data, err := io.ReadAll(io.LimitReader(f, 256<<10))
 	if err != nil {
-		return nil, err
+		return jpegThumbnail{}, err
 	}
-	return jpegThumbnailFromData(data)
+	return jpegThumbnailWithMetaFromData(data)
 }
 
 func jpegThumbnailFromData(data []byte) ([]byte, error) {
+	thumb, err := jpegThumbnailWithMetaFromData(data)
+	if err != nil {
+		return nil, err
+	}
+	return thumb.data, nil
+}
+
+func jpegThumbnailWithMetaFromData(data []byte) (jpegThumbnail, error) {
 	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
-		return nil, errors.New("不是 JPEG 文件")
+		return jpegThumbnail{}, errors.New("不是 JPEG 文件")
 	}
 	for i := 2; i+1 < len(data); {
 		if data[i] != 0xff {
@@ -64,18 +89,22 @@ func jpegThumbnailFromData(data []byte) ([]byte, error) {
 		}
 		segment := data[i+2 : i+length]
 		if marker == 0xe1 && len(segment) >= 14 && bytes.Equal(segment[:6], []byte("Exif\x00\x00")) {
-			if thumb, ok := exifJPEGThumbnail(segment[6:]); ok {
-				return thumb, nil
+			if thumb, ifd1Ori, ok := exifJPEGThumbnailInfo(segment[6:]); ok {
+				return jpegThumbnail{
+					data:            thumb,
+					ifd1Orientation: ifd1Ori,
+					parentMeta:      metadataFromBytes(data, ".jpg"),
+				}, nil
 			}
 		}
 		i += length
 	}
-	return nil, errors.New("未找到内嵌 JPEG 缩略图")
+	return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
 }
 
-func exifJPEGThumbnail(tiff []byte) ([]byte, bool) {
+func exifJPEGThumbnailInfo(tiff []byte) ([]byte, int, bool) {
 	if len(tiff) < 8 || (string(tiff[:2]) != "II" && string(tiff[:2]) != "MM") {
-		return nil, false
+		return nil, 0, false
 	}
 	little := string(tiff[:2]) == "II"
 	u16 := func(off int) uint16 {
@@ -97,47 +126,54 @@ func exifJPEGThumbnail(tiff []byte) ([]byte, bool) {
 		return uint32(tiff[off])<<24 | uint32(tiff[off+1])<<16 | uint32(tiff[off+2])<<8 | uint32(tiff[off+3])
 	}
 	if u16(2) != 42 {
-		return nil, false
+		return nil, 0, false
 	}
 	ifd := int(u32(4))
 	if ifd < 0 || ifd+2 > len(tiff) {
-		return nil, false
+		return nil, 0, false
 	}
 	count := int(u16(ifd))
 	nextAt := ifd + 2 + count*12
 	if nextAt+4 > len(tiff) {
-		return nil, false
+		return nil, 0, false
 	}
 	ifd = int(u32(nextAt)) // IFD1 contains the JPEG thumbnail pointers.
 	if ifd <= 0 || ifd+2 > len(tiff) {
-		return nil, false
+		return nil, 0, false
 	}
 	count = int(u16(ifd))
 	var offset, length uint32
+	ifd1Ori := 0
 	for n := 0; n < count; n++ {
 		entry := ifd + 2 + n*12
 		if entry+12 > len(tiff) {
 			break
 		}
 		tag, typ := u16(entry), u16(entry+2)
-		if typ != 4 || u32(entry+4) != 1 {
+		if u32(entry+4) != 1 || (typ != 3 && typ != 4) {
 			continue
 		}
+		val := u32(entry + 8)
+		if typ == 3 {
+			val = uint32(u16(entry + 8))
+		}
 		switch tag {
+		case 0x0112:
+			ifd1Ori = int(val)
 		case 0x0201:
-			offset = u32(entry + 8)
+			offset = val
 		case 0x0202:
-			length = u32(entry + 8)
+			length = val
 		}
 	}
 	if offset == 0 || length < 16 || uint64(offset)+uint64(length) > uint64(len(tiff)) {
-		return nil, false
+		return nil, 0, false
 	}
 	thumb := tiff[offset : offset+length]
 	if _, _, err := image.DecodeConfig(bytes.NewReader(thumb)); err != nil {
-		return nil, false
+		return nil, 0, false
 	}
-	return bytes.Clone(thumb), true
+	return bytes.Clone(thumb), ifd1Ori, true
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {

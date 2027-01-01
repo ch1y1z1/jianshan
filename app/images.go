@@ -370,13 +370,16 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	var data []byte
 	var err error
 	usedThumb := false
+	fromPlatformRaw := false
+	var thumbInfo jpegThumbnail
 	if p.isRaw() {
-		data, err = rawPreview(ctx, p.Path)
+		data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
 	} else if edge <= thumbnailEdge && (p.Ext == ".jpg" || p.Ext == ".jpeg") {
 		// EXIF thumbnails are already close to grid size and avoid decoding the
 		// camera's full-resolution JPEG. The complete file remains the fallback.
-		data, err = readJPEGThumbnail(ctx, p.Path)
+		thumbInfo, err = readJPEGThumbnailWithMeta(ctx, p.Path)
 		if err == nil {
+			data = thumbInfo.data
 			usedThumb = true
 		} else {
 			data, err = readEncoded(p.Path, 512<<20)
@@ -413,28 +416,58 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	}
 	var meta metadata
 	hasMeta := false
-	if !p.isRaw() && !usedThumb {
+	orientation := 0
+	b := img.Bounds()
+	switch {
+	case usedThumb:
+		parentMeta := thumbInfo.parentMeta
+		if parentMeta.Orientation == 0 {
+			parentMeta.Orientation = p.Meta.Orientation
+		}
+		if parentMeta.Width > 0 && parentMeta.Height > 0 {
+			meta = parentMeta
+			hasMeta = true
+		}
+		previewOri := parseJPEGMetadata(data, metadata{}).Orientation
+		orientation = resolveEmbeddedOrientation(
+			b.Dx(), b.Dy(),
+			previewOri, thumbInfo.ifd1Orientation,
+			parentMeta.Orientation, parentMeta.Width, parentMeta.Height,
+		)
+	case p.isRaw():
+		previewOri := parseJPEGMetadata(data, metadata{}).Orientation
+		if fromPlatformRaw {
+			// Platform decoders (e.g. macOS ImageIO / sips) already apply RAW
+			// orientation during conversion; only respect an explicit non-1
+			// orientation tag on the rendered JPEG itself.
+			if previewOri >= 2 && previewOri <= 8 {
+				orientation = previewOri
+			}
+		} else {
+			rawMeta := p.Meta
+			if (previewOri < 2 || previewOri > 8) && (!p.MetaLoaded || rawMeta.Orientation == 0) {
+				if loaded, rawErr := readPhotoMetadata(p.Path, p.Ext); rawErr == nil {
+					rawMeta = loaded
+					meta = loaded
+					hasMeta = true
+				}
+			}
+			orientation = resolveEmbeddedOrientation(
+				b.Dx(), b.Dy(),
+				previewOri, 0,
+				rawMeta.Orientation, rawMeta.Width, rawMeta.Height,
+			)
+		}
+	default:
 		meta = metadataFromBytes(data, p.Ext)
 		hasMeta = true
-	}
-	// Embedded previews sometimes have their own orientation. Prefer it,
-	// falling back to the camera's RAW orientation when the preview has none.
-	orientation := meta.Orientation
-	if orientation == 0 {
-		orientation = parseJPEGMetadata(data, metadata{}).Orientation
-	}
-	if orientation == 0 {
-		orientation = p.Meta.Orientation
-	}
-	if orientation == 0 && p.isRaw() && !p.MetaLoaded {
-		if rawMeta, rawErr := readPhotoMetadata(p.Path, p.Ext); rawErr == nil {
-			meta = rawMeta
-			hasMeta = true
-			orientation = rawMeta.Orientation
+		orientation = meta.Orientation
+		if orientation == 0 {
+			orientation = p.Meta.Orientation
 		}
 	}
 	img = orientImage(img, orientation)
-	b := img.Bounds()
+	b = img.Bounds()
 	if max(b.Dx(), b.Dy()) <= edge {
 		return img, meta, hasMeta, nil
 	}
@@ -442,6 +475,43 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*scale)), max(1, int(float64(b.Dy())*scale))))
 	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
 	return dst, meta, hasMeta, nil
+}
+
+// resolveEmbeddedOrientation decides how to rotate an embedded JPEG (an EXIF
+// IFD1 thumbnail or a camera RAW preview) using its own EXIF orientation (if
+// any) and the parent file's primary orientation, while avoiding double-rotating
+// previews that were already saved upright.
+func resolveEmbeddedOrientation(imgW, imgH, previewOri, ifd1Ori, parentOri, parentW, parentH int) int {
+	if previewOri >= 2 && previewOri <= 8 {
+		return previewOri
+	}
+	if ifd1Ori >= 2 && ifd1Ori <= 8 {
+		return ifd1Ori
+	}
+	if parentOri < 2 || parentOri > 8 {
+		return 0
+	}
+	if parentOri >= 5 {
+		// 90°/270° transforms swap aspect ratio. If the embedded preview already
+		// has the transposed aspect relative to the raw parent dimensions, it
+		// was pre-rotated by the camera or editor.
+		if parentW > 0 && parentH > 0 && parentW != parentH && imgW != imgH {
+			if (imgW > imgH) != (parentW > parentH) {
+				return 1
+			}
+			return parentOri
+		}
+		// Without parent dimensions, respect an explicit upright tag (1) when
+		// the decoded preview is already portrait.
+		if (previewOri == 1 || ifd1Ori == 1) && imgH > imgW {
+			return 1
+		}
+		return parentOri
+	}
+	if previewOri == 1 || ifd1Ori == 1 {
+		return 1
+	}
+	return parentOri
 }
 
 func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
@@ -516,10 +586,16 @@ func orientImage(src image.Image, o int) image.Image {
 // The timeout applies to external fallback decoders, which are cancellable
 // processes. Go's built-in decoders are bounded by encoded and pixel limits.
 func rawPreview(ctx context.Context, path string) ([]byte, error) {
+	data, _, err := rawPreviewWithSource(ctx, path)
+	return data, err
+}
+
+func rawPreviewWithSource(ctx context.Context, path string) ([]byte, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if data, err := embeddedJPEG(ctx, path); err == nil {
-		return data, nil
+		return data, false, nil
 	}
-	return platformRawPreview(ctx, path)
+	data, err := platformRawPreview(ctx, path)
+	return data, err == nil, err
 }

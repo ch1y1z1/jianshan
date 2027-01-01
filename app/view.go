@@ -791,79 +791,86 @@ func (a *app) edgeNavigation(c *ui.Context, right bool, label string, icon *ui.S
 
 func (a *app) gridView() {
 	size := a.gridSizeSig.Peek()
-	grid := ui.GridView(a.visiblePhotosTracked, func(p photo) string { return p.Path }, func(p photo, _ ui.ListRow) {
-		tile := ui.Column().Style(
-			s.Width(s.Fill),
-			s.Height(s.Fill),
-			s.Padding(5),
-			s.Gap(6),
-		)
-		if !isAndroid {
-			if data, dragErr := transfer.FileData(p.Path); dragErr == nil {
-				tile = tile.DragData(data)
-			}
-		}
-		tile.Children(func() {
-			ui.Box().Style(
-				s.Grow(1),
-				s.MinHeight(0),
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Background(s.Hex("#111315")),
-				s.Radius(3),
-				s.Overflow(s.Clip),
-			).Children(func() {
-				ui.Dynamic(func() {
-					_ = a.imageRevSig.Get()
-					bm, err, pending := a.image(p, false)
-					if bm != nil {
-						ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
-					} else {
-						label := p.typeLabel()
-						if pending {
-							label = "…"
-						} else if err != nil {
-							label += " · 无预览"
-						}
-						ui.Text(label).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	// Handle Ctrl+wheel / pinch on a wrapper Box rather than directly on
+	// GridView: calling OnScroll on a virtual container replaces its internal
+	// scroll handler, which breaks both wheel scrolling and scrollbar dragging.
+	var grid *ui.GridElement[photo, string]
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).
+		OnScroll(a.gridScroll).
+		OnPinch(a.gridPinch).
+		Children(func() {
+			grid = ui.GridView(a.visiblePhotosTracked, func(p photo) string { return p.Path }, func(p photo, _ ui.ListRow) {
+				tile := ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Padding(5),
+					s.Gap(6),
+				)
+				if !isAndroid {
+					if data, dragErr := transfer.FileData(p.Path); dragErr == nil {
+						tile = tile.DragData(data)
 					}
-				})
-				ui.Show(func() bool {
-					_ = a.pickedRevSig.Get()
-					return a.isPicked(p.Path)
-				}, func() {
+				}
+				tile.Children(func() {
 					ui.Box().Style(
-						s.Position(s.Absolute),
-						s.Top(6),
-						s.Right(6),
-						s.Width(22),
-						s.Height(22),
-						s.Radius(11),
-						s.Background(s.Palette.Accent),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Width(s.Fill),
 						s.Align(s.Center),
 						s.Justify(s.Center),
+						s.Background(s.Hex("#111315")),
+						s.Radius(3),
+						s.Overflow(s.Clip),
 					).Children(func() {
-						ui.Icon(iconPick).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.AccentText))
+						ui.Dynamic(func() {
+							_ = a.imageRevSig.Get()
+							bm, err, pending := a.image(p, false)
+							if bm != nil {
+								ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
+							} else {
+								label := p.typeLabel()
+								if pending {
+									label = "…"
+								} else if err != nil {
+									label += " · 无预览"
+								}
+								ui.Text(label).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							}
+						})
+						ui.Show(func() bool {
+							_ = a.pickedRevSig.Get()
+							return a.isPicked(p.Path)
+						}, func() {
+							ui.Box().Style(
+								s.Position(s.Absolute),
+								s.Top(6),
+								s.Right(6),
+								s.Width(22),
+								s.Height(22),
+								s.Radius(11),
+								s.Background(s.Palette.Accent),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Children(func() {
+								ui.Icon(iconPick).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.AccentText))
+							})
+						})
 					})
+					ui.Text(p.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1))
 				})
-			})
-			ui.Text(p.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1))
+			}).CellSize(size, size-10).
+				Select(a.selectedPathSig).
+				ItemLabel(func(p photo) string { return p.Name }).
+				OnActivate(func(p photo) {
+					a.selectedPathSig.Set(p.Path)
+					a.viewer.reset()
+					a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
+					a.modeSig.Set(viewSingle)
+				}).
+				Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12))
 		})
-	}).CellSize(size, size-10).
-		Select(a.selectedPathSig).
-		ItemLabel(func(p photo) string { return p.Name }).
-		OnActivate(func(p photo) {
-			a.selectedPathSig.Set(p.Path)
-			a.viewer.reset()
-			a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
-			a.modeSig.Set(viewSingle)
-		}).
-		Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12))
 
 	a.gridEl = grid
-	grid.OnScroll(a.gridScroll)
-	grid.OnPinch(a.gridPinch)
 	grid.Focus()
 
 	ui.Watch(a.gridSizeSig.Get, func(sz, _ float32) {

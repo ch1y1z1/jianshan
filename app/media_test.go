@@ -310,3 +310,228 @@ func TestThumbnailDoesNotOverridePrimaryOrientation(t *testing.T) {
 		t.Fatalf("primary orientation overwritten: %+v", m)
 	}
 }
+
+func portraitJPEGWithThumbnail(t *testing.T, mainW, mainH, thumbW, thumbH int, ifd0Ori, ifd1Ori uint16) []byte {
+	t.Helper()
+	thumb := jpegFixture(t, thumbW, thumbH)
+	mainImg := jpegFixture(t, mainW, mainH)
+	order := binary.LittleEndian
+
+	// IFD0: 1 entry (Orientation=ifd0Ori), next IFD points to IFD1.
+	ifd0Off := 8
+	ifd1Off := ifd0Off + 2 + 12 + 4
+	ifd1Count := 2
+	if ifd1Ori != 0 {
+		ifd1Count = 3
+	}
+	thumbOff := ifd1Off + 2 + ifd1Count*12 + 4
+	tiff := make([]byte, thumbOff+len(thumb))
+	copy(tiff, "II")
+	order.PutUint16(tiff[2:], 42)
+	order.PutUint32(tiff[4:], uint32(ifd0Off))
+
+	order.PutUint16(tiff[ifd0Off:], 1)
+	order.PutUint16(tiff[ifd0Off+2:], 0x0112)
+	order.PutUint16(tiff[ifd0Off+4:], 3)
+	order.PutUint32(tiff[ifd0Off+6:], 1)
+	order.PutUint16(tiff[ifd0Off+10:], ifd0Ori)
+	order.PutUint32(tiff[ifd0Off+14:], uint32(ifd1Off))
+
+	order.PutUint16(tiff[ifd1Off:], uint16(ifd1Count))
+	at := ifd1Off + 2
+	if ifd1Ori != 0 {
+		order.PutUint16(tiff[at:], 0x0112)
+		order.PutUint16(tiff[at+2:], 3)
+		order.PutUint32(tiff[at+4:], 1)
+		order.PutUint16(tiff[at+8:], ifd1Ori)
+		at += 12
+	}
+	order.PutUint16(tiff[at:], 0x0201)
+	order.PutUint16(tiff[at+2:], 4)
+	order.PutUint32(tiff[at+4:], 1)
+	order.PutUint32(tiff[at+8:], uint32(thumbOff))
+	at += 12
+	order.PutUint16(tiff[at:], 0x0202)
+	order.PutUint16(tiff[at+2:], 4)
+	order.PutUint32(tiff[at+4:], 1)
+	order.PutUint32(tiff[at+8:], uint32(len(thumb)))
+	copy(tiff[thumbOff:], thumb)
+
+	app1 := append([]byte("Exif\x00\x00"), tiff...)
+	out := []byte{0xff, 0xd8, 0xff, 0xe1, byte((len(app1) + 2) >> 8), byte(len(app1) + 2)}
+	out = append(out, app1...)
+	return append(out, mainImg[2:]...)
+}
+
+func TestPortraitJPEGThumbnailOrientsWithoutPreloadedMeta(t *testing.T) {
+	dir := t.TempDir()
+	// Unrotated landscape thumbnail (48x32) inside a portrait JPEG (120x80, Orientation=6).
+	path := filepath.Join(dir, "portrait.jpg")
+	if err := os.WriteFile(path, portraitJPEGWithThumbnail(t, 120, 80, 48, 32, 6, 0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate v0.1.15 lazy folder scan where p.Meta is empty and MetaLoaded is false.
+	p := photo{Path: path, Name: "portrait.jpg", Ext: ".jpg"}
+	img, meta, hasMeta, err := decodePhotoWithMeta(context.Background(), p, thumbnailEdge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 32 || b.Dy() != 48 {
+		t.Fatalf("portrait thumbnail bounds = %v, want 32x48 upright", b)
+	}
+	if !hasMeta || meta.Orientation != 6 {
+		t.Fatalf("expected parent EXIF metadata from thumbnail read, got hasMeta=%v meta=%+v", hasMeta, meta)
+	}
+
+	// Pre-rotated upright thumbnail (32x48) must NOT be double-rotated back to landscape.
+	preRotated := filepath.Join(dir, "prerotated.jpg")
+	if err := os.WriteFile(preRotated, portraitJPEGWithThumbnail(t, 120, 80, 32, 48, 6, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	img2, err := decodePhoto(context.Background(), photo{Path: preRotated, Name: "prerotated.jpg", Ext: ".jpg"}, thumbnailEdge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img2.Bounds(); b.Dx() != 32 || b.Dy() != 48 {
+		t.Fatalf("pre-rotated thumbnail was double-rotated: bounds = %v, want 32x48", b)
+	}
+}
+
+func TestPortraitRAWWithOrientationOnePreviewUsesRAWOrientation(t *testing.T) {
+	// Embedded preview JPEG has its own APP1 Orientation=1 but landscape pixels (80x40),
+	// while the outer RAW TIFF IFD0 declares Orientation=6.
+	order := binary.LittleEndian
+	previewTiff := make([]byte, 26)
+	copy(previewTiff, "II")
+	order.PutUint16(previewTiff[2:], 42)
+	order.PutUint32(previewTiff[4:], 8)
+	order.PutUint16(previewTiff[8:], 1)
+	order.PutUint16(previewTiff[10:], 0x0112)
+	order.PutUint16(previewTiff[12:], 3)
+	order.PutUint32(previewTiff[14:], 1)
+	order.PutUint16(previewTiff[18:], 1) // Orientation=1 in preview EXIF
+	app1 := append([]byte("Exif\x00\x00"), previewTiff...)
+	preview := []byte{0xff, 0xd8, 0xff, 0xe1, byte((len(app1) + 2) >> 8), byte(len(app1) + 2)}
+	preview = append(preview, app1...)
+	preview = append(preview, jpegFixture(t, 80, 40)[2:]...)
+
+	// Outer RAW TIFF header: Width=80, Height=40, Orientation=6.
+	rawHdr := make([]byte, 8+2+3*12+4)
+	copy(rawHdr, "II")
+	order.PutUint16(rawHdr[2:], 42)
+	order.PutUint32(rawHdr[4:], 8)
+	order.PutUint16(rawHdr[8:], 3)
+	putTag := func(idx int, tag, typ uint16, val uint32) {
+		at := 10 + idx*12
+		order.PutUint16(rawHdr[at:], tag)
+		order.PutUint16(rawHdr[at+2:], typ)
+		order.PutUint32(rawHdr[at+4:], 1)
+		if typ == 3 {
+			order.PutUint16(rawHdr[at+8:], uint16(val))
+		} else {
+			order.PutUint32(rawHdr[at+8:], val)
+		}
+	}
+	putTag(0, 0x0100, 4, 80)
+	putTag(1, 0x0101, 4, 40)
+	putTag(2, 0x0112, 3, 6)
+
+	path := filepath.Join(t.TempDir(), "portrait.nef")
+	if err := os.WriteFile(path, append(rawHdr, preview...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := decodePhoto(context.Background(), photo{Path: path, Name: "portrait.nef", Ext: ".nef"}, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != 40 || b.Dy() != 80 {
+		t.Fatalf("portrait RAW bounds = %v, want 40x80 upright", b)
+	}
+}
+
+func TestTruncatedExifAndExtraFormatOrientations(t *testing.T) {
+	// 1. Truncated APP1 Exif (length claims more bytes than bounded 64 KiB buffer).
+	full := exifJPEG(t, binary.LittleEndian)
+	// Truncate right in the middle of APP1 so i+length > len(data).
+	truncated := append([]byte(nil), full[:80]...)
+	binary.BigEndian.PutUint16(truncated[4:6], 60000)
+	if m := parseJPEGMetadata(truncated, metadata{}); m.Orientation != 6 {
+		t.Fatalf("truncated APP1 orientation = %d, want 6", m.Orientation)
+	}
+
+	// 2. Helper minimal TIFF block with Orientation=8.
+	tiff8 := make([]byte, 26)
+	copy(tiff8, "II")
+	binary.LittleEndian.PutUint16(tiff8[2:], 42)
+	binary.LittleEndian.PutUint32(tiff8[4:], 8)
+	binary.LittleEndian.PutUint16(tiff8[8:], 1)
+	binary.LittleEndian.PutUint16(tiff8[10:], 0x0112)
+	binary.LittleEndian.PutUint16(tiff8[12:], 3)
+	binary.LittleEndian.PutUint32(tiff8[14:], 1)
+	binary.LittleEndian.PutUint16(tiff8[18:], 8)
+
+	// Panasonic RW2 (magic 85) & Olympus ORF (magic RO).
+	rw2 := append([]byte(nil), tiff8...)
+	binary.LittleEndian.PutUint16(rw2[2:], 85)
+	if m := metadataFromBytes(rw2, ".rw2"); m.Orientation != 8 {
+		t.Fatalf("RW2 orientation = %d, want 8", m.Orientation)
+	}
+	orf := append([]byte(nil), tiff8...)
+	binary.LittleEndian.PutUint16(orf[2:], 0x4f52)
+	if m := metadataFromBytes(orf, ".orf"); m.Orientation != 8 {
+		t.Fatalf("ORF orientation = %d, want 8", m.Orientation)
+	}
+
+	// Canon CR3 (ftyp + moov + Canon uuid + CMT1).
+	box := func(typ string, payload []byte) []byte {
+		b := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+		copy(b[4:8], typ)
+		copy(b[8:], payload)
+		return b
+	}
+	cmt1 := box("CMT1", tiff8)
+	uuidBox := box("uuid", append(append([]byte(nil), cr3CanonUUID...), cmt1...))
+	cr3 := append(box("ftyp", []byte("crx \x00\x00\x00\x01crx ")), box("moov", uuidBox)...)
+	if m := metadataFromBytes(cr3, ".cr3"); m.Orientation != 8 {
+		t.Fatalf("CR3 orientation = %d, want 8", m.Orientation)
+	}
+
+	// Fuji RAF (magic + embedded JPEG offset at 84).
+	raf := make([]byte, 128)
+	copy(raf, "FUJIFILMCCD-RAW ")
+	binary.BigEndian.PutUint32(raf[84:88], 128)
+	binary.BigEndian.PutUint32(raf[88:92], uint32(len(full)))
+	raf = append(raf, full...)
+	if m := metadataFromBytes(raf, ".raf"); m.Orientation != 6 {
+		t.Fatalf("RAF orientation = %d, want 6", m.Orientation)
+	}
+
+	// WebP EXIF chunk.
+	exifChunk := make([]byte, 8+len(tiff8))
+	copy(exifChunk[0:4], "EXIF")
+	binary.LittleEndian.PutUint32(exifChunk[4:8], uint32(len(tiff8)))
+	copy(exifChunk[8:], tiff8)
+	webp := make([]byte, 12+len(exifChunk))
+	copy(webp[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(webp[4:8], uint32(4+len(exifChunk)))
+	copy(webp[8:12], "WEBP")
+	copy(webp[12:], exifChunk)
+	if m := metadataFromBytes(webp, ".webp"); m.Orientation != 8 {
+		t.Fatalf("WebP orientation = %d, want 8", m.Orientation)
+	}
+
+	// PNG eXIf chunk.
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 20, 10)))
+	pb := pngBuf.Bytes()
+	// Insert eXIf chunk right before the 12-byte IEND chunk.
+	eXIf := make([]byte, 8+len(tiff8)+4)
+	binary.BigEndian.PutUint32(eXIf[0:4], uint32(len(tiff8)))
+	copy(eXIf[4:8], "eXIf")
+	copy(eXIf[8:], tiff8)
+	pngWithExif := append(append(append([]byte(nil), pb[:len(pb)-12]...), eXIf...), pb[len(pb)-12:]...)
+	if m := metadataFromBytes(pngWithExif, ".png"); m.Orientation != 8 {
+		t.Fatalf("PNG eXIf orientation = %d, want 8", m.Orientation)
+	}
+}
