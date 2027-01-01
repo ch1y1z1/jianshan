@@ -3,11 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"os"
+	"runtime"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -27,6 +32,7 @@ type imageKey struct {
 	edge  int
 }
 type imageEntry struct {
+	key        imageKey
 	bitmap     *ui.Bitmap
 	err        error
 	pending    bool
@@ -35,6 +41,9 @@ type imageEntry struct {
 	used       uint64
 	bytes      int64
 	cancel     context.CancelFunc
+	lruPrev    *imageEntry
+	lruNext    *imageEntry
+	inLRU      bool
 }
 
 type previewJob struct {
@@ -45,9 +54,165 @@ type previewJob struct {
 	entry      *imageEntry
 }
 
-// All cache state is owned by the UI thread. At most two decoding workers
-// run concurrently; folder changes cancel outstanding work and stale results
-// cannot enter the next folder's cache.
+func cacheBucket(large bool) int {
+	if large {
+		return 1
+	}
+	return 0
+}
+
+func (a *app) imagePathSignal(path string) *ui.Signal[uint64] {
+	if sig, ok := a.imagePathSigs[path]; ok {
+		return sig
+	}
+	sig := ui.NewSignal(uint64(0))
+	a.imagePathSigs[path] = sig
+	return sig
+}
+
+func (a *app) notifyImagePath(path string) {
+	if sig, ok := a.imagePathSigs[path]; ok {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
+func (a *app) lruPushFront(e *imageEntry) {
+	b := cacheBucket(e.key.large)
+	if e.inLRU {
+		if a.lruHead[b] == e {
+			return
+		}
+		a.lruRemove(e)
+	}
+	e.lruPrev = nil
+	e.lruNext = a.lruHead[b]
+	if a.lruHead[b] != nil {
+		a.lruHead[b].lruPrev = e
+	} else {
+		a.lruTail[b] = e
+	}
+	a.lruHead[b] = e
+	e.inLRU = true
+}
+
+func (a *app) lruRemove(e *imageEntry) {
+	if !e.inLRU {
+		return
+	}
+	b := cacheBucket(e.key.large)
+	if e.lruPrev != nil {
+		e.lruPrev.lruNext = e.lruNext
+	} else {
+		a.lruHead[b] = e.lruNext
+	}
+	if e.lruNext != nil {
+		e.lruNext.lruPrev = e.lruPrev
+	} else {
+		a.lruTail[b] = e.lruPrev
+	}
+	e.lruPrev, e.lruNext, e.inLRU = nil, nil, false
+}
+
+func (a *app) touchImageEntry(e *imageEntry) {
+	a.cacheClock++
+	e.used = a.cacheClock
+	a.lruPushFront(e)
+}
+
+func (a *app) putImage(key imageKey, e *imageEntry) {
+	a.ensureImageIndex()
+	if old, ok := a.images[key]; ok {
+		a.deleteImage(key)
+		if old.cancel != nil {
+			old.cancel()
+		}
+	}
+	e.key = key
+	a.images[key] = e
+	byPath := a.imagesByPath[key.path]
+	if byPath == nil {
+		byPath = make(map[imageKey]*imageEntry, 2)
+		a.imagesByPath[key.path] = byPath
+	}
+	byPath[key] = e
+	a.cacheBytes[cacheBucket(key.large)] += e.bytes
+	a.lruPushFront(e)
+	a.indexedImages++
+}
+
+func (a *app) deleteImage(key imageKey) {
+	e, ok := a.images[key]
+	if !ok {
+		return
+	}
+	delete(a.images, key)
+	if byPath := a.imagesByPath[key.path]; byPath != nil {
+		delete(byPath, key)
+		if len(byPath) == 0 {
+			delete(a.imagesByPath, key.path)
+		}
+	}
+	a.cacheBytes[cacheBucket(key.large)] -= e.bytes
+	a.lruRemove(e)
+	a.indexedImages--
+}
+
+func (a *app) clearImages() {
+	for _, e := range a.images {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		e.lruPrev, e.lruNext, e.inLRU = nil, nil, false
+	}
+	a.images = make(map[imageKey]*imageEntry)
+	a.imagesByPath = make(map[string]map[imageKey]*imageEntry)
+	a.lruHead = [2]*imageEntry{}
+	a.lruTail = [2]*imageEntry{}
+	a.cacheBytes = [2]int64{}
+	a.indexedImages = 0
+}
+
+// ensureImageIndex stays synchronized even if tests populate a.images directly.
+func (a *app) ensureImageIndex() {
+	if a.indexedImages == len(a.images) {
+		return
+	}
+	a.imagesByPath = make(map[string]map[imageKey]*imageEntry, len(a.images))
+	a.lruHead = [2]*imageEntry{}
+	a.lruTail = [2]*imageEntry{}
+	a.cacheBytes = [2]int64{}
+	ordered := make([]*imageEntry, 0, len(a.images))
+	for k, e := range a.images {
+		e.key = k
+		e.lruPrev, e.lruNext, e.inLRU = nil, nil, false
+		byPath := a.imagesByPath[k.path]
+		if byPath == nil {
+			byPath = make(map[imageKey]*imageEntry, 2)
+			a.imagesByPath[k.path] = byPath
+		}
+		byPath[k] = e
+		a.cacheBytes[cacheBucket(k.large)] += e.bytes
+		ordered = append(ordered, e)
+	}
+	// Push oldest first so the newest entry ends up at lruHead.
+	slices.SortFunc(ordered, func(x, y *imageEntry) int {
+		if x.used < y.used {
+			return -1
+		}
+		if x.used > y.used {
+			return 1
+		}
+		return 0
+	})
+	for _, e := range ordered {
+		a.lruPushFront(e)
+	}
+	a.indexedImages = len(a.images)
+}
+
+// All cache state is owned by the UI thread. Decoding runs on a bounded pool
+// of background workers; folder changes cancel outstanding work and stale
+// results cannot enter the next folder's cache.
 func (a *app) image(p photo, large bool, requestedEdge ...int) (*ui.Bitmap, error, bool) {
 	return a.requestImage(p, large, large, false, false, requestedEdge...)
 }
@@ -61,6 +226,7 @@ func (a *app) preloadFullImage(p photo, requestedEdge int) {
 }
 
 func (a *app) requestImage(p photo, large, urgent, background, full bool, requestedEdge ...int) (*ui.Bitmap, error, bool) {
+	a.ensureImageIndex()
 	edge := thumbnailEdge
 	if large {
 		edge = previewEdge
@@ -70,51 +236,52 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	}
 	edge = min(imageEdgeBucket(edge), platformMaxPreviewEdge())
 	key := imageKey{path: p.Path, large: large, edge: edge}
-	a.cacheClock++
 	if e := a.images[key]; e != nil {
 		if urgent && e.pending && e.background {
 			if e.cancel != nil {
 				e.cancel()
 			}
-			delete(a.images, key)
+			a.deleteImage(key)
 		} else {
-			e.used = a.cacheClock
+			a.touchImageEntry(e)
 			return e.bitmap, e.err, e.pending
 		}
 	}
-	if e := a.images[imageKey{path: p.Path, large: large}]; e != nil {
+	zeroKey := imageKey{path: p.Path, large: large}
+	if e := a.images[zeroKey]; e != nil {
 		if urgent && e.pending && e.background {
 			if e.cancel != nil {
 				e.cancel()
 			}
-			delete(a.images, imageKey{path: p.Path, large: large})
+			a.deleteImage(zeroKey)
 		} else {
-			e.used = a.cacheClock
+			a.touchImageEntry(e)
 			return e.bitmap, e.err, e.pending
 		}
 	}
 	bestEdge := int(^uint(0) >> 1)
 	var ready *imageEntry
-	for cachedKey, entry := range a.images {
-		if cachedKey.path == p.Path && cachedKey.large == large && !entry.pending && entry.bitmap != nil && cachedKey.edge >= edge && cachedKey.edge < bestEdge {
+	for cachedKey, entry := range a.imagesByPath[p.Path] {
+		if cachedKey.large == large && !entry.pending && entry.bitmap != nil && cachedKey.edge >= edge && cachedKey.edge < bestEdge {
 			bestEdge, ready = cachedKey.edge, entry
 		}
 	}
 	if ready != nil {
-		ready.used = a.cacheClock
+		a.touchImageEntry(ready)
 		return ready.bitmap, ready.err, false
 	}
 	if a.win == nil {
 		return nil, nil, false
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	e := &imageEntry{pending: true, background: background, full: full, used: a.cacheClock, cancel: cancel}
+	a.cacheClock++
+	e := &imageEntry{key: key, pending: true, background: background, full: full, used: a.cacheClock, cancel: cancel}
 	job := previewJob{key: key, photo: p, generation: a.generation, ctx: ctx, entry: e}
-	a.images[key] = e
+	a.putImage(key, e)
 	select {
 	case a.previewQueue(large, urgent, background) <- job:
 	default:
-		delete(a.images, key)
+		a.deleteImage(key)
 		cancel()
 		// The visible cells retry on the frame produced by the next completion.
 	}
@@ -131,22 +298,39 @@ func (a *app) previewQueue(large, urgent, background bool) chan previewJob {
 	return a.jobs
 }
 
-func (a *app) cancelStalePreloads(keep map[string]bool, currentPath string) {
-	for key, entry := range a.images {
-		staleFull := entry.full && key.path != currentPath
-		staleAdjacent := entry.background && !entry.full && !keep[key.path]
-		if key.large && entry.pending && (staleFull || staleAdjacent) {
-			if entry.cancel != nil {
-				entry.cancel()
+func (a *app) cancelStalePreloads(keep []photo, currentPath string) {
+	if len(a.images) == 0 {
+		return
+	}
+	a.ensureImageIndex()
+	for e := a.lruHead[1]; e != nil; {
+		next := e.lruNext
+		if e.pending {
+			staleFull := e.full && e.key.path != currentPath
+			staleAdjacent := e.background && !e.full
+			if staleAdjacent {
+				for i := range keep {
+					if keep[i].Path == e.key.path {
+						staleAdjacent = false
+						break
+					}
+				}
 			}
-			delete(a.images, key)
+			if staleFull || staleAdjacent {
+				if e.cancel != nil {
+					e.cancel()
+				}
+				a.deleteImage(e.key)
+			}
 		}
+		e = next
 	}
 }
 
 // handleMemoryWarning drops off-screen cached bitmaps and cancels background
 // preloads when the OS (especially Android) reports memory pressure.
 func (a *app) handleMemoryWarning() {
+	a.ensureImageIndex()
 	current := a.selectedPathSig.Peek()
 	dropped := false
 	for key, entry := range a.images {
@@ -154,7 +338,7 @@ func (a *app) handleMemoryWarning() {
 			if entry.cancel != nil {
 				entry.cancel()
 			}
-			delete(a.images, key)
+			a.deleteImage(key)
 			dropped = true
 			continue
 		}
@@ -162,7 +346,7 @@ func (a *app) handleMemoryWarning() {
 			if entry.cancel != nil {
 				entry.cancel()
 			}
-			delete(a.images, key)
+			a.deleteImage(key)
 			dropped = true
 		}
 	}
@@ -181,9 +365,10 @@ func imageEdgeBucket(edge int) int {
 }
 
 func (a *app) cachedImage(p photo, large bool) *ui.Bitmap {
+	a.ensureImageIndex()
 	var best *imageEntry
-	for key, entry := range a.images {
-		if key.path == p.Path && key.large == large && !entry.pending && entry.bitmap != nil {
+	for key, entry := range a.imagesByPath[p.Path] {
+		if key.large == large && !entry.pending && entry.bitmap != nil {
 			if best == nil || key.edge > 0 && key.edge > imageEdgeBucket(thumbnailEdge) {
 				best = entry
 			}
@@ -192,24 +377,23 @@ func (a *app) cachedImage(p photo, large bool) *ui.Bitmap {
 	if best == nil {
 		return nil
 	}
-	a.cacheClock++
-	best.used = a.cacheClock
+	a.touchImageEntry(best)
 	return best.bitmap
 }
 
 func (a *app) cachedImageAtLeast(p photo, large bool, edge int) *ui.Bitmap {
+	a.ensureImageIndex()
 	bestEdge := int(^uint(0) >> 1)
 	var best *imageEntry
-	for key, entry := range a.images {
-		if key.path == p.Path && key.large == large && key.edge >= edge && !entry.pending && entry.bitmap != nil && key.edge < bestEdge {
+	for key, entry := range a.imagesByPath[p.Path] {
+		if key.large == large && key.edge >= edge && !entry.pending && entry.bitmap != nil && key.edge < bestEdge {
 			bestEdge, best = key.edge, entry
 		}
 	}
 	if best == nil {
 		return nil
 	}
-	a.cacheClock++
-	best.used = a.cacheClock
+	a.touchImageEntry(best)
 	return best.bitmap
 }
 
@@ -219,10 +403,15 @@ func (a *app) clearPhotoErrors(path string) bool {
 	if path == "" {
 		return false
 	}
+	a.ensureImageIndex()
+	byPath := a.imagesByPath[path]
+	if len(byPath) == 0 {
+		return false
+	}
 	cleared := false
-	for key, entry := range a.images {
-		if key.path == path && !entry.pending && entry.err != nil {
-			delete(a.images, key)
+	for key, entry := range byPath {
+		if !entry.pending && entry.err != nil {
+			a.deleteImage(key)
 			cleared = true
 		}
 	}
@@ -233,15 +422,16 @@ func (a *app) retryPhoto(path string) {
 	if path == "" {
 		return
 	}
-	for key, entry := range a.images {
-		if key.path == path && (entry.err != nil || entry.pending) {
+	a.ensureImageIndex()
+	for key, entry := range a.imagesByPath[path] {
+		if entry.err != nil || entry.pending {
 			if entry.cancel != nil {
 				entry.cancel()
 			}
-			delete(a.images, key)
+			a.deleteImage(key)
 		}
 	}
-	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
+	a.notifyImagePath(path)
 }
 
 func (a *app) startWorkers() {
@@ -304,8 +494,8 @@ func (a *app) processPreviewJob(job previewJob) {
 	if job.ctx.Err() != nil {
 		return
 	}
-	// Constructing a bitmap doesn't touch a renderer. Ownership transfers
-	// to the UI thread when the completion callback runs.
+	// Constructing a bitmap doesn't touch a renderer. When img is already a
+	// tightly-packed *image.RGBA, ui.NewBitmap reuses its pixels zero-copy.
 	var bitmap *ui.Bitmap
 	var size int64
 	if err == nil {
@@ -314,6 +504,7 @@ func (a *app) processPreviewJob(job previewJob) {
 		size = int64(b.Dx()) * int64(b.Dy()) * 4
 	}
 	a.win.Update(func() {
+		a.ensureImageIndex()
 		if a.generation != job.generation || a.images[job.key] != job.entry {
 			return
 		}
@@ -321,40 +512,31 @@ func (a *app) processPreviewJob(job previewJob) {
 			job.entry.cancel()
 			job.entry.cancel = nil
 		}
+		bucket := cacheBucket(job.key.large)
+		a.cacheBytes[bucket] += size - job.entry.bytes
 		job.entry.bitmap, job.entry.err, job.entry.pending, job.entry.bytes = bitmap, err, false, size
+		a.touchImageEntry(job.entry)
 		if err == nil && hasMeta {
 			a.applyPhotoMetadata(job.photo.Path, meta)
 		}
 		a.trimImages(job.key.large, job.key)
-		a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
+		a.notifyImagePath(job.key.path)
 	})
 }
 
 func (a *app) trimImages(large bool, keep imageKey) {
+	a.ensureImageIndex()
 	budget := int64(thumbnailBudget)
 	if large {
 		budget = platformPreviewBudget()
 	}
-	var total int64
-	for k, e := range a.images {
-		if k.large == large {
-			total += e.bytes
+	b := cacheBucket(large)
+	for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
+		prev := e.lruPrev
+		if e.key != keep && !e.pending && e.bytes > 0 {
+			a.deleteImage(e.key)
 		}
-	}
-	for total > budget {
-		var oldest imageKey
-		var found bool
-		age := uint64(math.MaxUint64)
-		for k, e := range a.images {
-			if k.large == large && k != keep && !e.pending && e.bytes > 0 && e.used < age {
-				oldest, age, found = k, e.used, true
-			}
-		}
-		if !found {
-			return
-		}
-		total -= a.images[oldest].bytes
-		delete(a.images, oldest)
+		e = prev
 	}
 }
 
@@ -371,9 +553,15 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	var err error
 	usedThumb := false
 	fromPlatformRaw := false
+	var fastRawMeta metadata
+	hasFastRawMeta := false
 	var thumbInfo jpegThumbnail
 	if p.isRaw() {
-		data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
+		if fastData, rm, rmOK, ok := fastRawPreview(ctx, p.Path, p.Ext, edge); ok {
+			data, fastRawMeta, hasFastRawMeta = fastData, rm, rmOK
+		} else {
+			data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
+		}
 	} else if edge <= thumbnailEdge && (p.Ext == ".jpg" || p.Ext == ".jpeg") {
 		// EXIF thumbnails are already close to grid size and avoid decoding the
 		// camera's full-resolution JPEG. The complete file remains the fallback.
@@ -445,7 +633,13 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 			}
 		} else {
 			rawMeta := p.Meta
-			if (previewOri < 2 || previewOri > 8) && !p.MetaLoaded {
+			if hasFastRawMeta {
+				rawMeta = fastRawMeta
+				if !p.MetaLoaded {
+					meta = fastRawMeta
+					hasMeta = true
+				}
+			} else if (previewOri < 2 || previewOri > 8) && !p.MetaLoaded {
 				if loaded, rawErr := readPhotoMetadata(p.Path, p.Ext); rawErr == nil {
 					rawMeta = loaded
 					meta = loaded
@@ -466,15 +660,21 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 			orientation = p.Meta.Orientation
 		}
 	}
-	img = orientImage(img, orientation)
-	b = img.Bounds()
-	if max(b.Dx(), b.Dy()) <= edge {
-		return img, meta, hasMeta, nil
+	// Fuse downscale + orient into a single pass for *image.RGBA so we never
+	// allocate or traverse an intermediate full-size RGBA buffer.
+	if max(b.Dx(), b.Dy()) > edge {
+		scale := float64(edge) / float64(max(b.Dx(), b.Dy()))
+		dstW := max(1, int(float64(b.Dx())*scale))
+		dstH := max(1, int(float64(b.Dy())*scale))
+		if rgba, ok := img.(*image.RGBA); ok {
+			img = downscaleAndOrientRGBA(rgba, dstW, dstH, orientation)
+		} else {
+			img = orientImage(downscaleImage(img, dstW, dstH), orientation)
+		}
+	} else {
+		img = orientImage(img, orientation)
 	}
-	scale := float64(edge) / float64(max(b.Dx(), b.Dy()))
-	dst := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*scale)), max(1, int(float64(b.Dy())*scale))))
-	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
-	return dst, meta, hasMeta, nil
+	return img, meta, hasMeta, nil
 }
 
 // resolveEmbeddedOrientation decides how to rotate an embedded JPEG (an EXIF
@@ -520,20 +720,39 @@ func resolveEmbeddedOrientation(imgW, imgH, previewOri, ifd1Ori, parentOri, pare
 }
 
 func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
-	cfg, err := jpegn.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
+	w, h, ok := jpegDimensions(data)
+	if !ok {
+		cfg, err := jpegn.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		w, h = cfg.Width, cfg.Height
 	}
 	denom := 1
-	maxDimension := max(cfg.Width, cfg.Height)
-	for denom < 8 && maxDimension/(denom*2) >= max(1, edge) {
+	maxDimension := max(w, h)
+	// Allow a 6.25% margin (15/16) when choosing hardware-like IDCT scaling:
+	// imageEdgeBucket rounds viewport sizes up by up to 255px, so a 4000px
+	// photo in a 2048px bucket can decode at 1/2 (2000px) with 4x faster IDCT
+	// and zero extra downscale pass, while full-res zoom stays at ScaleDenom=1.
+	minTarget := max(1, (edge*15)/16)
+	for denom < 8 && maxDimension/(denom*2) >= minTarget {
 		denom *= 2
 	}
+	decodedMax := maxDimension / denom
 	method := jpegn.CatmullRom
-	if fast {
+	// When fast thumbnail decoding or any subsequent downscale will average
+	// pixels anyway, NearestNeighbor chroma avoids allocating two huge
+	// temporary chroma planes inside jpegn (~27% of decode RAM).
+	if fast || decodedMax > edge {
 		method = jpegn.NearestNeighbor
 	}
-	return jpegn.Decode(bytes.NewReader(data), &jpegn.Options{ScaleDenom: denom, UpsampleMethod: method})
+	// ToRGBA activates jpegn's NEON/AVX2 SIMD YCbCr->RGBA conversion and lets
+	// ui.NewBitmap adopt the resulting *image.RGBA zero-copy.
+	return jpegn.Decode(bytes.NewReader(data), &jpegn.Options{
+		ToRGBA:         true,
+		ScaleDenom:     denom,
+		UpsampleMethod: method,
+	})
 }
 
 func readEncoded(path string, limit int64) ([]byte, error) {
@@ -549,12 +768,321 @@ func readEncoded(path string, limit int64) ([]byte, error) {
 	if st.Size() > limit {
 		return nil, fmt.Errorf("文件超过 %.0f MB", float64(limit)/(1<<20))
 	}
+	if st.Mode().IsRegular() && st.Size() > 0 {
+		buf := make([]byte, st.Size())
+		n, readErr := io.ReadFull(f, buf)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, readErr
+		}
+		return buf[:n], nil
+	}
 	return readLimited(f, limit)
+}
+
+func parallelTileWorkers(pixels int) int {
+	if isAndroid || pixels < 1_000_000 {
+		return 1
+	}
+	return min(max(runtime.GOMAXPROCS(0), 1), 4)
+}
+
+func downscaleImage(src image.Image, dstW, dstH int) image.Image {
+	if rgba, ok := src.(*image.RGBA); ok {
+		return downscaleAndOrientRGBA(rgba, dstW, dstH, 1)
+	}
+	b := src.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+	return dst
+}
+
+// downscaleAndOrientRGBA shrinks *image.RGBA and applies EXIF orientation o in
+// one fused, L1 cache-blocked pass (no intermediate RGBA buffer): area
+// averaging for >=2x shrink and 2-channel SWAR fixed-point bilinear otherwise.
+func downscaleAndOrientRGBA(src *image.RGBA, dstW, dstH, o int) *image.RGBA {
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 {
+		return image.NewRGBA(image.Rect(0, 0, max(1, dstW), max(1, dstH)))
+	}
+	if o < 2 || o > 8 {
+		o = 1
+	}
+	outW, outH := dstW, dstH
+	if o >= 5 {
+		outW, outH = dstH, dstW
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	srcPix := src.Pix
+	dstPix := dst.Pix
+	srcStride := src.Stride
+	dstStride := dst.Stride
+	baseOff := src.PixOffset(b.Min.X, b.Min.Y)
+
+	if srcW >= dstW*2 && srcH >= dstH*2 {
+		x0s := make([]int, dstW)
+		x1s := make([]int, dstW)
+		for dx := 0; dx < dstW; dx++ {
+			sx0 := (dx * srcW) / dstW
+			sx1 := ((dx + 1) * srcW) / dstW
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			x0s[dx] = sx0 * 4
+			x1s[dx] = sx1 * 4
+		}
+		runAreaRange := func(dyStart, dyEnd int) {
+			for dy := dyStart; dy < dyEnd; dy++ {
+				sy0 := (dy * srcH) / dstH
+				sy1 := ((dy + 1) * srcH) / dstH
+				if sy1 <= sy0 {
+					sy1 = sy0 + 1
+				}
+				rows := uint32(sy1 - sy0)
+				var dOff, dStep int
+				switch o {
+				case 1:
+					dOff, dStep = dy*dstStride, 4
+				case 2:
+					dOff, dStep = dy*dstStride+(dstW-1)*4, -4
+				case 3:
+					dOff, dStep = (dstH-1-dy)*dstStride+(dstW-1)*4, -4
+				case 4:
+					dOff, dStep = (dstH-1-dy)*dstStride, 4
+				case 5:
+					dOff, dStep = dy*4, dstStride
+				case 6:
+					dOff, dStep = (dstH-1-dy)*4, dstStride
+				case 7:
+					dOff, dStep = (dstW-1)*dstStride+(dstH-1-dy)*4, -dstStride
+				case 8:
+					dOff, dStep = (dstW-1)*dstStride+dy*4, -dstStride
+				}
+				for dx := 0; dx < dstW; dx++ {
+					sx0b, sx1b := x0s[dx], x1s[dx]
+					cnt := rows * uint32((sx1b-sx0b)>>2)
+					half := cnt >> 1
+					var sr, sg, sb, sa uint32
+					for sy := sy0; sy < sy1; sy++ {
+						sRow := srcPix[baseOff+sy*srcStride : baseOff+sy*srcStride+sx1b]
+						for sx := sx0b; sx < sx1b; sx += 4 {
+							sr += uint32(sRow[sx])
+							sg += uint32(sRow[sx+1])
+							sb += uint32(sRow[sx+2])
+							sa += uint32(sRow[sx+3])
+						}
+					}
+					px := uint32((sr+half)/cnt) | uint32((sg+half)/cnt)<<8 | uint32((sb+half)/cnt)<<16 | uint32((sa+half)/cnt)<<24
+					binary.LittleEndian.PutUint32(dstPix[dOff:], px)
+					dOff += dStep
+				}
+			}
+		}
+		workers := parallelTileWorkers(dstW * dstH)
+		if workers <= 1 {
+			runAreaRange(0, dstH)
+			return dst
+		}
+		var wg sync.WaitGroup
+		chunk := (dstH + workers - 1) / workers
+		for w := 0; w < workers; w++ {
+			y0 := w * chunk
+			y1 := min(y0+chunk, dstH)
+			if y0 >= y1 {
+				break
+			}
+			wg.Add(1)
+			go func(a, b int) {
+				defer wg.Done()
+				runAreaRange(a, b)
+			}(y0, y1)
+		}
+		wg.Wait()
+		return dst
+	}
+
+	// SWAR 2-channel fixed-point bilinear: weights sum to 256 so each 16-bit
+	// lane stays <= 255*256+128 = 65408 (zero carry between channels).
+	x0s := make([]int, dstW)
+	x1s := make([]int, dstW)
+	wxs := make([]uint32, dstW)
+	scaleX := float64(srcW) / float64(dstW)
+	scaleY := float64(srcH) / float64(dstH)
+	maxX := srcW - 1
+	maxY := srcH - 1
+	for dx := 0; dx < dstW; dx++ {
+		fx := (float64(dx)+0.5)*scaleX - 0.5
+		if fx < 0 {
+			fx = 0
+		} else if fx > float64(maxX) {
+			fx = float64(maxX)
+		}
+		sx0 := int(fx)
+		sx1 := min(sx0+1, maxX)
+		x0s[dx] = sx0 * 4
+		x1s[dx] = sx1 * 4
+		wxs[dx] = uint32(math.Round((fx - float64(sx0)) * 256))
+	}
+
+	y0s := make([]int, dstH)
+	y1s := make([]int, dstH)
+	wys := make([]uint32, dstH)
+	for dy := 0; dy < dstH; dy++ {
+		fy := (float64(dy)+0.5)*scaleY - 0.5
+		if fy < 0 {
+			fy = 0
+		} else if fy > float64(maxY) {
+			fy = float64(maxY)
+		}
+		sy0 := int(fy)
+		sy1 := min(sy0+1, maxY)
+		y0s[dy] = baseOff + sy0*srcStride
+		y1s[dy] = baseOff + sy1*srcStride
+		wys[dy] = uint32(math.Round((fy - float64(sy0)) * 256))
+	}
+
+	// For 90°/270° transposes (o >= 5), use 32x32 tiles so transposed writes
+	// stay in L1 cache instead of missing cache on every single pixel store.
+	if o >= 5 {
+		step := dstStride
+		if o == 7 || o == 8 {
+			step = -dstStride
+		}
+		runTransposeStripe := func(txStart, txEnd int) {
+			const tile = 32
+			for ty := 0; ty < dstH; ty += tile {
+				tyEnd := min(ty+tile, dstH)
+				for tx := txStart; tx < txEnd; tx += tile {
+					xEnd := min(tx+tile, txEnd)
+					for dy := ty; dy < tyEnd; dy++ {
+						wy := wys[dy]
+						iwy := 256 - wy
+						row0 := srcPix[y0s[dy]:]
+						row1 := srcPix[y1s[dy]:]
+						var dxOff int
+						if o == 5 || o == 8 {
+							dxOff = dy * 4
+						} else {
+							dxOff = (dstH - 1 - dy) * 4
+						}
+						var dOff int
+						if o == 5 || o == 6 {
+							dOff = tx*dstStride + dxOff
+						} else {
+							dOff = (dstW-1-tx)*dstStride + dxOff
+						}
+						for dx := tx; dx < xEnd; dx++ {
+							o0, o1 := x0s[dx], x1s[dx]
+							wx := wxs[dx]
+							iwx := 256 - wx
+							w00 := (iwx * iwy) >> 8
+							w01 := (wx * iwy) >> 8
+							w10 := (iwx * wy) >> 8
+							w11 := 256 - w00 - w01 - w10
+							p00 := binary.LittleEndian.Uint32(row0[o0:])
+							p01 := binary.LittleEndian.Uint32(row0[o1:])
+							p10 := binary.LittleEndian.Uint32(row1[o0:])
+							p11 := binary.LittleEndian.Uint32(row1[o1:])
+							rb := (p00&0x00ff00ff)*w00 + (p01&0x00ff00ff)*w01 + (p10&0x00ff00ff)*w10 + (p11&0x00ff00ff)*w11 + 0x00800080
+							ga := ((p00>>8)&0x00ff00ff)*w00 + ((p01>>8)&0x00ff00ff)*w01 + ((p10>>8)&0x00ff00ff)*w10 + ((p11>>8)&0x00ff00ff)*w11 + 0x00800080
+							binary.LittleEndian.PutUint32(dstPix[dOff:], ((rb>>8)&0x00ff00ff)|(ga&0xff00ff00))
+							dOff += step
+						}
+					}
+				}
+			}
+		}
+		workers := parallelTileWorkers(dstW * dstH)
+		if workers <= 1 {
+			runTransposeStripe(0, dstW)
+			return dst
+		}
+		var wg sync.WaitGroup
+		chunk := ((dstW+workers-1)/workers + 31) &^ 31
+		for w := 0; w < workers; w++ {
+			x0 := w * chunk
+			x1 := min(x0+chunk, dstW)
+			if x0 >= x1 {
+				break
+			}
+			wg.Add(1)
+			go func(a, b int) {
+				defer wg.Done()
+				runTransposeStripe(a, b)
+			}(x0, x1)
+		}
+		wg.Wait()
+		return dst
+	}
+
+	runRows := func(dyStart, dyEnd int) {
+		for dy := dyStart; dy < dyEnd; dy++ {
+			wy := wys[dy]
+			iwy := 256 - wy
+			row0 := srcPix[y0s[dy]:]
+			row1 := srcPix[y1s[dy]:]
+			var dOff, dStep int
+			switch o {
+			case 1:
+				dOff, dStep = dy*dstStride, 4
+			case 2:
+				dOff, dStep = dy*dstStride+(dstW-1)*4, -4
+			case 3:
+				dOff, dStep = (dstH-1-dy)*dstStride+(dstW-1)*4, -4
+			case 4:
+				dOff, dStep = (dstH-1-dy)*dstStride, 4
+			}
+			for dx := 0; dx < dstW; dx++ {
+				o0, o1 := x0s[dx], x1s[dx]
+				wx := wxs[dx]
+				iwx := 256 - wx
+				w00 := (iwx * iwy) >> 8
+				w01 := (wx * iwy) >> 8
+				w10 := (iwx * wy) >> 8
+				w11 := 256 - w00 - w01 - w10
+				p00 := binary.LittleEndian.Uint32(row0[o0:])
+				p01 := binary.LittleEndian.Uint32(row0[o1:])
+				p10 := binary.LittleEndian.Uint32(row1[o0:])
+				p11 := binary.LittleEndian.Uint32(row1[o1:])
+				rb := (p00&0x00ff00ff)*w00 + (p01&0x00ff00ff)*w01 + (p10&0x00ff00ff)*w10 + (p11&0x00ff00ff)*w11 + 0x00800080
+				ga := ((p00>>8)&0x00ff00ff)*w00 + ((p01>>8)&0x00ff00ff)*w01 + ((p10>>8)&0x00ff00ff)*w10 + ((p11>>8)&0x00ff00ff)*w11 + 0x00800080
+				binary.LittleEndian.PutUint32(dstPix[dOff:], ((rb>>8)&0x00ff00ff)|(ga&0xff00ff00))
+				dOff += dStep
+			}
+		}
+	}
+	workers := parallelTileWorkers(dstW * dstH)
+	if workers <= 1 {
+		runRows(0, dstH)
+		return dst
+	}
+	var wg sync.WaitGroup
+	chunk := (dstH + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		y0 := w * chunk
+		y1 := min(y0+chunk, dstH)
+		if y0 >= y1 {
+			break
+		}
+		wg.Add(1)
+		go func(a, b int) {
+			defer wg.Done()
+			runRows(a, b)
+		}(y0, y1)
+	}
+	wg.Wait()
+	return dst
 }
 
 func orientImage(src image.Image, o int) image.Image {
 	if o < 2 || o > 8 {
 		return src
+	}
+	switch s := src.(type) {
+	case *image.RGBA:
+		return orientRGBA(s, o)
+	case *image.YCbCr:
+		return orientYCbCr(s, o)
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -583,6 +1111,233 @@ func orientImage(src image.Image, o int) image.Image {
 				dx, dy = y, w-1-x
 			}
 			dst.Set(dx, dy, src.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return dst
+}
+
+// orientRGBA rotates/flips *image.RGBA directly on Pix slices using 32-bit
+// pixel loads/stores and 32x32 L1 cache-blocked tiles with incremental offsets.
+func orientRGBA(src *image.RGBA, o int) *image.RGBA {
+	if o < 2 || o > 8 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dw, dh := w, h
+	if o >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	if w == 0 || h == 0 {
+		return dst
+	}
+	srcPix := src.Pix
+	dstPix := dst.Pix
+	srcStride := src.Stride
+	dstStride := dst.Stride
+	baseOff := src.PixOffset(b.Min.X, b.Min.Y)
+
+	switch o {
+	case 2:
+		for y := 0; y < h; y++ {
+			sRow := srcPix[baseOff+y*srcStride : baseOff+y*srcStride+w*4]
+			dRow := dstPix[y*dstStride : y*dstStride+w*4]
+			for x, di := 0, (w-1)*4; x < w*4; x, di = x+4, di-4 {
+				px := binary.LittleEndian.Uint32(sRow[x:])
+				binary.LittleEndian.PutUint32(dRow[di:], px)
+			}
+		}
+	case 3:
+		for y := 0; y < h; y++ {
+			sRow := srcPix[baseOff+y*srcStride : baseOff+y*srcStride+w*4]
+			dRow := dstPix[(h-1-y)*dstStride : (h-1-y)*dstStride+w*4]
+			for x, di := 0, (w-1)*4; x < w*4; x, di = x+4, di-4 {
+				px := binary.LittleEndian.Uint32(sRow[x:])
+				binary.LittleEndian.PutUint32(dRow[di:], px)
+			}
+		}
+	case 4:
+		rowBytes := w * 4
+		for y := 0; y < h; y++ {
+			sOff := baseOff + y*srcStride
+			dOff := (h - 1 - y) * dstStride
+			copy(dstPix[dOff:dOff+rowBytes], srcPix[sOff:sOff+rowBytes])
+		}
+	case 5, 6, 7, 8:
+		const tile = 32
+		step := dstStride
+		if o == 7 || o == 8 {
+			step = -dstStride
+		}
+		runStripe := func(txStart, txEnd int) {
+			for ty := 0; ty < h; ty += tile {
+				yEnd := min(ty+tile, h)
+				for tx := txStart; tx < txEnd; tx += tile {
+					xEnd := min(tx+tile, txEnd)
+					txB, xEndB := tx*4, xEnd*4
+					for y := ty; y < yEnd; y++ {
+						sRow := srcPix[baseOff+y*srcStride : baseOff+y*srcStride+xEndB]
+						var dxOff int
+						if o == 5 || o == 8 {
+							dxOff = y * 4
+						} else {
+							dxOff = (h - 1 - y) * 4
+						}
+						var dOff int
+						if o == 5 || o == 6 {
+							dOff = tx*dstStride + dxOff
+						} else {
+							dOff = (w-1-tx)*dstStride + dxOff
+						}
+						for sx := txB; sx < xEndB; sx += 4 {
+							px := binary.LittleEndian.Uint32(sRow[sx:])
+							binary.LittleEndian.PutUint32(dstPix[dOff:], px)
+							dOff += step
+						}
+					}
+				}
+			}
+		}
+		workers := parallelTileWorkers(w * h)
+		if workers <= 1 {
+			runStripe(0, w)
+			return dst
+		}
+		var wg sync.WaitGroup
+		chunk := ((w+workers-1)/workers + tile - 1) &^ (tile - 1)
+		for wi := 0; wi < workers; wi++ {
+			x0 := wi * chunk
+			x1 := min(x0+chunk, w)
+			if x0 >= x1 {
+				break
+			}
+			wg.Add(1)
+			go func(a, b int) {
+				defer wg.Done()
+				runStripe(a, b)
+			}(x0, x1)
+		}
+		wg.Wait()
+	}
+	return dst
+}
+
+// orientYCbCr converts and orients *image.YCbCr directly from Y/Cb/Cr planes
+// without interface boxing or per-pixel heap allocations, using cache-blocked
+// tiles and hoisted orientation strides.
+func orientYCbCr(src *image.YCbCr, o int) *image.RGBA {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if o < 2 || o > 8 {
+		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+		return rgba
+	}
+	dw, dh := w, h
+	if o >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	if w == 0 || h == 0 {
+		return dst
+	}
+	var xShift, yShift uint
+	switch src.SubsampleRatio {
+	case image.YCbCrSubsampleRatio444:
+		xShift, yShift = 0, 0
+	case image.YCbCrSubsampleRatio422:
+		xShift, yShift = 1, 0
+	case image.YCbCrSubsampleRatio420:
+		xShift, yShift = 1, 1
+	case image.YCbCrSubsampleRatio440:
+		xShift, yShift = 0, 1
+	case image.YCbCrSubsampleRatio411:
+		xShift, yShift = 2, 0
+	case image.YCbCrSubsampleRatio410:
+		xShift, yShift = 2, 1
+	default:
+		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+		return orientRGBA(rgba, o)
+	}
+	if b.Min != (image.Point{}) {
+		rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+		return orientRGBA(rgba, o)
+	}
+	yPix, cbPix, crPix := src.Y, src.Cb, src.Cr
+	yStride, cStride := src.YStride, src.CStride
+	dstPix := dst.Pix
+	dstStride := dst.Stride
+
+	var dStep int
+	switch o {
+	case 2, 3:
+		dStep = -4
+	case 4:
+		dStep = 4
+	case 5, 6:
+		dStep = dstStride
+	case 7, 8:
+		dStep = -dstStride
+	}
+
+	const tile = 32
+	for ty := 0; ty < h; ty += tile {
+		yEnd := min(ty+tile, h)
+		for tx := 0; tx < w; tx += tile {
+			xEnd := min(tx+tile, w)
+			for y := ty; y < yEnd; y++ {
+				yRow := yPix[y*yStride : y*yStride+xEnd]
+				cOffRow := (y >> yShift) * cStride
+				cbRow := cbPix[cOffRow:]
+				crRow := crPix[cOffRow:]
+				var dOff int
+				switch o {
+				case 2:
+					dOff = y*dstStride + (w-1-tx)*4
+				case 3:
+					dOff = (h-1-y)*dstStride + (w-1-tx)*4
+				case 4:
+					dOff = (h-1-y)*dstStride + tx*4
+				case 5:
+					dOff = tx*dstStride + y*4
+				case 6:
+					dOff = tx*dstStride + (h-1-y)*4
+				case 7:
+					dOff = (w-1-tx)*dstStride + (h-1-y)*4
+				case 8:
+					dOff = (w-1-tx)*dstStride + y*4
+				}
+				for x := tx; x < xEnd; x++ {
+					cx := x >> xShift
+					yy1 := int32(yRow[x]) * 0x10101
+					cb1 := int32(cbRow[cx]) - 128
+					cr1 := int32(crRow[cx]) - 128
+					r := yy1 + 91881*cr1
+					if uint32(r)&0xff000000 == 0 {
+						r >>= 16
+					} else {
+						r = ^(r >> 31)
+					}
+					g := yy1 - 22554*cb1 - 46802*cr1
+					if uint32(g)&0xff000000 == 0 {
+						g >>= 16
+					} else {
+						g = ^(g >> 31)
+					}
+					bl := yy1 + 116130*cb1
+					if uint32(bl)&0xff000000 == 0 {
+						bl >>= 16
+					} else {
+						bl = ^(bl >> 31)
+					}
+					px := uint32(uint8(r)) | uint32(uint8(g))<<8 | uint32(uint8(bl))<<16 | 0xff000000
+					binary.LittleEndian.PutUint32(dstPix[dOff:], px)
+					dOff += dStep
+				}
+			}
 		}
 	}
 	return dst

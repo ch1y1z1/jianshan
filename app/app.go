@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -68,27 +69,38 @@ type app struct {
 	folderMetaStarted bool
 
 	// Visible list cache keyed on filter/sort/photos/picked state.
-	visible        []photo
-	visibleValid   bool
-	lastPhotosRev  uint64
-	lastPickedRev  uint64
-	lastFilter     filterState
-	lastSort       sortMode
-	lastDescending bool
+	visible         []photo
+	visibleIndex    map[string]int
+	visibleValid    bool
+	photoIndex      map[string]int
+	photoIndexLen   int
+	photoIndexValid bool
+	lastPhotosRev   uint64
+	lastPickedRev   uint64
+	lastFilter      filterState
+	lastSort        sortMode
+	lastDescending  bool
 
-	dialogOpen  bool
-	generation  uint64
-	ctx         context.Context
-	cancel      context.CancelFunc
-	jobs        chan previewJob
-	urgentJobs  chan previewJob
-	preloadJobs chan previewJob
-	images      map[imageKey]*imageEntry
-	cacheClock  uint64
+	dialogOpen    bool
+	generation    uint64
+	ctx           context.Context
+	cancel        context.CancelFunc
+	jobs          chan previewJob
+	urgentJobs    chan previewJob
+	preloadJobs   chan previewJob
+	images        map[imageKey]*imageEntry
+	imagesByPath  map[string]map[imageKey]*imageEntry
+	imagePathSigs map[string]*ui.Signal[uint64]
+	lruHead       [2]*imageEntry
+	lruTail       [2]*imageEntry
+	cacheBytes    [2]int64
+	indexedImages int
+	cacheClock    uint64
 }
 
 func newApp() *app {
 	ctx, cancel := context.WithCancel(context.Background())
+	jobsCap, urgentCap, preloadCap := platformQueueCapacities()
 	a := &app{
 		dirSig:               ui.NewSignal(""),
 		photosRevSig:         ui.NewSignal(uint64(0)),
@@ -131,10 +143,12 @@ func newApp() *app {
 		metaPending:          make(map[string]bool),
 		ctx:                  ctx,
 		cancel:               cancel,
-		jobs:                 make(chan previewJob, 64),
-		urgentJobs:           make(chan previewJob, 16),
-		preloadJobs:          make(chan previewJob, 32),
+		jobs:                 make(chan previewJob, jobsCap),
+		urgentJobs:           make(chan previewJob, urgentCap),
+		preloadJobs:          make(chan previewJob, preloadCap),
 		images:               make(map[imageKey]*imageEntry),
+		imagesByPath:         make(map[string]map[imageKey]*imageEntry),
+		imagePathSigs:        make(map[string]*ui.Signal[uint64]),
 	}
 	return a
 }
@@ -187,15 +201,22 @@ func (a *app) applyPhotoMetadataBatch(updates map[string]metadata) {
 	if len(updates) == 0 {
 		return
 	}
+	idxMap := a.ensurePhotoIndex()
 	changed := false
-	for i := range a.photos {
-		meta, ok := updates[a.photos[i].Path]
-		if !ok {
+	for path, meta := range updates {
+		i, ok := idxMap[path]
+		if !ok || i < 0 || i >= len(a.photos) {
 			continue
 		}
-		delete(a.metaPending, a.photos[i].Path)
+		delete(a.metaPending, path)
 		a.photos[i].Meta = meta
 		a.photos[i].MetaLoaded = true
+		if a.visibleValid {
+			if vi, vok := a.visibleIndex[path]; vok && vi >= 0 && vi < len(a.visible) {
+				a.visible[vi].Meta = meta
+				a.visible[vi].MetaLoaded = true
+			}
+		}
 		changed = true
 	}
 	if !changed {
@@ -203,7 +224,7 @@ func (a *app) applyPhotoMetadataBatch(updates map[string]metadata) {
 	}
 	a.metaRevSig.Set(a.metaRevSig.Peek() + 1)
 	if a.sortSig.Peek().needsMetadata() || a.filterHasISOSig.Peek() {
-		a.invalidatePhotos()
+		a.visibleValid = false
 		a.photosRevSig.Set(a.photosRevSig.Peek() + 1)
 	}
 }
@@ -254,14 +275,59 @@ func (a *app) ensureFolderMetadataAsync() {
 	}
 	a.folderMetaStarted = true
 	generation, ctx, win := a.generation, a.ctx, a.win
+	workers := platformWorkerCount()
+	batchSize := 64
+	if isAndroid {
+		batchSize = 16
+	}
 	go func() {
-		batch := make(map[string]metadata, 16)
+		type metaResult struct {
+			path string
+			meta metadata
+		}
+		work := make(chan photo, min(len(pending), workers*4))
+		results := make(chan metaResult, min(len(pending), batchSize*2))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for p := range work {
+					if ctx.Err() != nil {
+						return
+					}
+					if meta, err := readPhotoMetadata(p.Path, p.Ext); err == nil {
+						select {
+						case results <- metaResult{path: p.Path, meta: meta}:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+			}()
+		}
+		go func() {
+			defer close(work)
+			for _, p := range pending {
+				select {
+				case work <- p:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+
+		batch := make(map[string]metadata, batchSize)
 		flush := func() {
 			if len(batch) == 0 {
 				return
 			}
 			out := batch
-			batch = make(map[string]metadata, 16)
+			batch = make(map[string]metadata, batchSize)
 			win.Update(func() {
 				if a.generation != generation {
 					return
@@ -269,15 +335,13 @@ func (a *app) ensureFolderMetadataAsync() {
 				a.applyPhotoMetadataBatch(out)
 			})
 		}
-		for _, p := range pending {
+		for res := range results {
 			if ctx.Err() != nil {
 				return
 			}
-			if meta, err := readPhotoMetadata(p.Path, p.Ext); err == nil {
-				batch[p.Path] = meta
-				if len(batch) >= 16 {
-					flush()
-				}
+			batch[res.path] = res.meta
+			if len(batch) >= batchSize {
+				flush()
 			}
 		}
 		if ctx.Err() == nil {
@@ -296,7 +360,8 @@ func (a *app) loadFolderAsync(path string) {
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	a.generation++
 	generation, ctx, win := a.generation, a.ctx, a.win
-	a.images = make(map[imageKey]*imageEntry)
+	a.clearImages()
+	clear(a.imagePathSigs)
 	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	a.viewer.reset()
 	a.viewer.path = ""

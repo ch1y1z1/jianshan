@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -28,8 +29,66 @@ var previewExtensions = map[string]bool{".jpg": true, ".jpeg": true, ".png": tru
 var rawExtensions = map[string]bool{".cr2": true, ".cr3": true, ".nef": true, ".nrw": true, ".arw": true, ".orf": true, ".rw2": true, ".raf": true, ".dng": true, ".pef": true, ".srw": true}
 
 func supportedExtension(ext string) bool {
-	ext = strings.ToLower(ext)
-	return previewExtensions[ext] || rawExtensions[ext]
+	_, ok := canonicalSupportedExt(ext)
+	return ok
+}
+
+// canonicalSupportedExt returns the interned lowercase extension without
+// allocating on uppercase camera filenames like ".JPG" or ".NEF".
+func canonicalSupportedExt(ext string) (string, bool) {
+	if len(ext) < 4 || len(ext) > 5 || ext[0] != '.' {
+		return "", false
+	}
+	var low [5]byte
+	low[0] = '.'
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		low[i] = c
+	}
+	switch string(low[:len(ext)]) {
+	case ".jpg":
+		return ".jpg", true
+	case ".jpeg":
+		return ".jpeg", true
+	case ".png":
+		return ".png", true
+	case ".gif":
+		return ".gif", true
+	case ".webp":
+		return ".webp", true
+	case ".bmp":
+		return ".bmp", true
+	case ".tif":
+		return ".tif", true
+	case ".tiff":
+		return ".tiff", true
+	case ".cr2":
+		return ".cr2", true
+	case ".cr3":
+		return ".cr3", true
+	case ".nef":
+		return ".nef", true
+	case ".nrw":
+		return ".nrw", true
+	case ".arw":
+		return ".arw", true
+	case ".orf":
+		return ".orf", true
+	case ".rw2":
+		return ".rw2", true
+	case ".raf":
+		return ".raf", true
+	case ".dng":
+		return ".dng", true
+	case ".pef":
+		return ".pef", true
+	case ".srw":
+		return ".srw", true
+	}
+	return "", false
 }
 
 func scanFolder(dir string) ([]photo, error) { return scanFolderContext(context.Background(), dir) }
@@ -38,20 +97,34 @@ func scanFolder(dir string) ([]photo, error) { return scanFolderContext(context.
 // entries only (without opening individual files). EXIF metadata is loaded
 // lazily on demand so large camera cards over USB/FUSE open immediately.
 func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
+	cleanDir := filepath.Clean(dir)
+	prefix := cleanDir
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
 	photos := make([]photo, 0, len(entries))
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for i, entry := range entries {
+		if i&0xff == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		if entry.IsDir() {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if !supportedExtension(ext) {
+		name := entry.Name()
+		if len(name) == 0 || name[0] == '.' {
+			continue
+		}
+		ext, ok := canonicalSupportedExt(filepath.Ext(name))
+		if !ok {
 			continue
 		}
 		info, err := entry.Info()
@@ -59,8 +132,8 @@ func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 			continue
 		}
 		photos = append(photos, photo{
-			Path:     filepath.Join(dir, entry.Name()),
-			Name:     entry.Name(),
+			Path:     prefix + name,
+			Name:     name,
 			Ext:      ext,
 			Size:     info.Size(),
 			Modified: info.ModTime(),
@@ -70,8 +143,7 @@ func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 }
 
 func headerReadLimit(ext string) int64 {
-	ext = strings.ToLower(ext)
-	if ext == ".jpg" || ext == ".jpeg" {
+	if ext == ".jpg" || ext == ".jpeg" || strings.EqualFold(ext, ".jpg") || strings.EqualFold(ext, ".jpeg") {
 		return jpegHeaderReadLimit
 	}
 	return rawHeaderReadLimit
@@ -83,32 +155,59 @@ func readHeader(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, headerReadLimit(filepath.Ext(path))))
+	limit := headerReadLimit(filepath.Ext(path))
+	buf := make([]byte, limit)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 func readPhotoMetadata(path, ext string) (metadata, error) {
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(path))
 	}
-	data, err := readHeader(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return metadata{}, err
 	}
-	m := metadataFromBytes(data, ext)
-	if m.Orientation == 0 {
-		m = readSeekedMetadata(path, ext, data, m)
+	limit := headerReadLimit(ext)
+	var pool *sync.Pool
+	if limit <= jpegHeaderReadLimit {
+		pool = &headerBufPool64K
+	} else {
+		pool = &headerBufPool256K
 	}
+	bufPtr := pool.Get().(*[]byte)
+	buf := (*bufPtr)[:limit]
+	n, readErr := io.ReadFull(f, buf)
+	f.Close()
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		pool.Put(bufPtr)
+		return metadata{}, readErr
+	}
+	prefix := buf[:n]
+	m := metadataFromBytes(prefix, ext)
+	if m.Orientation == 0 {
+		m = readSeekedMetadata(path, ext, prefix, m)
+	}
+	pool.Put(bufPtr)
 	return m, nil
 }
 
 func metadataFromBytes(data []byte, ext string) metadata {
 	m := metadata{}
+	if ext == ".jpg" || ext == ".jpeg" {
+		if w, h, ok := jpegDimensions(data); ok {
+			m.Width, m.Height = w, h
+		}
+		return parseJPEGMetadata(data, m)
+	}
 	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
 		m.Width, m.Height = cfg.Width, cfg.Height
 	}
 	switch {
-	case ext == ".jpg" || ext == ".jpeg":
-		return parseJPEGMetadata(data, m)
 	case ext == ".png":
 		return parsePNGMetadata(data, m)
 	case ext == ".webp":

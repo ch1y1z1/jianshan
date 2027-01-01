@@ -35,15 +35,7 @@ func (a *app) view() {
 	// Reconcile selection whenever the visible photo list changes.
 	ui.Effect(func() {
 		items := a.visiblePhotosTracked()
-		path := a.selectedPathSig.Peek()
-		found := false
-		for _, p := range items {
-			if p.Path == path {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if a.currentVisibleIndex(items) < 0 {
 			if len(items) == 0 {
 				a.selectedPathSig.OwnedWrite().Set("")
 			} else {
@@ -519,6 +511,7 @@ func (a *app) imageStage(c *ui.Context) {
 			a.updateStageBitmap(nil)
 			return stageOutcome{state: "loading"}
 		}
+		_ = a.imagePathSignal(p.Path).Get()
 		if a.viewer.path != p.Path {
 			a.clearPhotoErrors(p.Path)
 			a.viewer = imageViewport{el: a.viewer.el, path: p.Path, viewport: a.viewer.viewport}
@@ -543,7 +536,10 @@ func (a *app) imageStage(c *ui.Context) {
 				if placeholder == nil {
 					low, _, lowPending := a.image(p, false)
 					placeholder = low
-					if lowPending && low == nil {
+					// On Android (single USB worker), let the tiny thumbnail
+					// complete before starting the large preview; on desktop,
+					// enqueue both in parallel so workers decode simultaneously.
+					if isAndroid && lowPending && low == nil {
 						a.updateStageBitmap(nil)
 						return stageOutcome{state: "loading"}
 					}
@@ -672,6 +668,9 @@ func (a *app) imageStage(c *ui.Context) {
 			ready := func() bool {
 				_ = a.viewportRevSig.Get()
 				_ = a.imageRevSig.Get()
+				if path := a.selectedPathSig.Get(); path != "" {
+					_ = a.imagePathSignal(path).Get()
+				}
 				return a.viewer.width > 0
 			}
 			iconButton("缩小", iconMinus, nil).Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.zoomCenter(.8); a.notifyViewport() })
@@ -738,18 +737,16 @@ func (a *app) preloadFullResolution(p photo, currentEdge int) {
 
 func (a *app) preloadAdjacent(items []photo, idx, edge int) {
 	radius := platformPreloadRadius()
-	keep := make(map[string]bool, radius*2+1)
-	if idx >= 0 && idx < len(items) {
-		for n := max(0, idx-radius); n <= min(len(items)-1, idx+radius); n++ {
-			keep[items[n].Path] = true
-		}
-	}
+	var keep []photo
 	currentPath := ""
 	if idx >= 0 && idx < len(items) {
+		lo := max(0, idx-radius)
+		hi := min(len(items), idx+radius+1)
+		keep = items[lo:hi]
 		currentPath = items[idx].Path
 	}
 	a.cancelStalePreloads(keep, currentPath)
-	if idx < 0 || idx >= len(items) {
+	if len(keep) == 0 {
 		return
 	}
 	for n := max(0, idx-radius); n <= min(len(items)-1, idx+radius); n++ {
@@ -824,6 +821,7 @@ func (a *app) gridView() {
 					).Children(func() {
 						ui.Dynamic(func() {
 							_ = a.imageRevSig.Get()
+							_ = a.imagePathSignal(p.Path).Get()
 							bm, err, pending := a.image(p, false)
 							if bm != nil {
 								ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))

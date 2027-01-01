@@ -750,3 +750,202 @@ func TestSeekedMetadataBeyondHeaderLimit(t *testing.T) {
 		t.Fatal("WebP without VP8X EXIF flag unnecessarily requested seek")
 	}
 }
+
+func TestDownscaleAndOrientRGBAAllOrientations(t *testing.T) {
+	// Distinct colors in the four quadrants so every rotation/flip is unambiguous.
+	makeSrc := func(w, h int) *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				var c color.RGBA
+				switch {
+				case x < w/2 && y < h/2:
+					c = color.RGBA{R: 220, G: 20, B: 20, A: 255} // top-left: red
+				case x >= w/2 && y < h/2:
+					c = color.RGBA{R: 20, G: 220, B: 20, A: 255} // top-right: green
+				case x < w/2 && y >= h/2:
+					c = color.RGBA{R: 20, G: 20, B: 220, A: 255} // bottom-left: blue
+				default:
+					c = color.RGBA{R: 220, G: 220, B: 20, A: 255} // bottom-right: yellow
+				}
+				img.SetRGBA(x, y, c)
+			}
+		}
+		return img
+	}
+
+	cases := []struct {
+		name                 string
+		srcW, srcH           int
+		dstW, dstH           int
+		toleranceChannelDiff int
+	}{
+		{"area_>=2x", 80, 40, 20, 10, 0},
+		{"bilinear_<2x", 60, 40, 40, 26, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := makeSrc(tc.srcW, tc.srcH)
+			for o := 1; o <= 8; o++ {
+				fused := downscaleAndOrientRGBA(src, tc.dstW, tc.dstH, o)
+				ref := orientRGBA(downscaleAndOrientRGBA(src, tc.dstW, tc.dstH, 1), o)
+				if fused.Bounds() != ref.Bounds() {
+					t.Fatalf("o=%d bounds=%v want %v", o, fused.Bounds(), ref.Bounds())
+				}
+				b := fused.Bounds()
+				for y := 0; y < b.Dy(); y++ {
+					for x := 0; x < b.Dx(); x++ {
+						fc := fused.RGBAAt(x, y)
+						rc := ref.RGBAAt(x, y)
+						diff := func(a, b uint8) int {
+							if a > b {
+								return int(a - b)
+							}
+							return int(b - a)
+						}
+						if diff(fc.R, rc.R) > tc.toleranceChannelDiff ||
+							diff(fc.G, rc.G) > tc.toleranceChannelDiff ||
+							diff(fc.B, rc.B) > tc.toleranceChannelDiff ||
+							diff(fc.A, rc.A) > tc.toleranceChannelDiff {
+							t.Fatalf("o=%d (%d,%d) got %+v want %+v", o, x, y, fc, rc)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOrientYCbCrAllOrientations(t *testing.T) {
+	for _, ratio := range []image.YCbCrSubsampleRatio{
+		image.YCbCrSubsampleRatio444,
+		image.YCbCrSubsampleRatio422,
+		image.YCbCrSubsampleRatio420,
+	} {
+		src := image.NewYCbCr(image.Rect(0, 0, 12, 8), ratio)
+		for y := 0; y < 8; y++ {
+			for x := 0; x < 12; x++ {
+				src.Y[src.YOffset(x, y)] = uint8(40 + x*12 + y*8)
+				ci := src.COffset(x, y)
+				src.Cb[ci] = uint8(100 + x*4)
+				src.Cr[ci] = uint8(140 - y*5)
+			}
+		}
+		for o := 2; o <= 8; o++ {
+			got := orientYCbCr(src, o)
+			// Compare against reference RGBA conversion followed by orientRGBA.
+			rgba := image.NewRGBA(src.Bounds())
+			for y := 0; y < 8; y++ {
+				for x := 0; x < 12; x++ {
+					rgba.Set(x, y, src.At(x, y))
+				}
+			}
+			want := orientRGBA(rgba, o)
+			if got.Bounds() != want.Bounds() || !bytes.Equal(got.Pix, want.Pix) {
+				t.Fatalf("ratio=%v o=%d pixel mismatch", ratio, o)
+			}
+		}
+	}
+}
+
+func TestFastRawPreviewTIFFAndRAFAndCR3(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. TIFF-based RAW with small (640x426) and large (2400x1600) SubIFD previews.
+	nefPath := filepath.Join(dir, "sample.nef")
+	if err := os.WriteFile(nefPath, makeSyntheticRAW(t, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	thumbBytes, meta, hasMeta, ok := fastRawPreview(context.Background(), nefPath, ".nef", thumbnailEdge)
+	if !ok || !hasMeta || meta.Orientation != 6 {
+		t.Fatalf("fastRawPreview thumb failed: ok=%v hasMeta=%v meta=%+v", ok, hasMeta, meta)
+	}
+	if w, h, wok := jpegDimensions(thumbBytes); !wok || w != 640 || h != 426 {
+		t.Fatalf("thumb preview dims = %dx%d (ok=%v), want 640x426", w, h, wok)
+	}
+	largeBytes, _, _, ok := fastRawPreview(context.Background(), nefPath, ".nef", 2048)
+	if !ok {
+		t.Fatal("fastRawPreview large failed")
+	}
+	if w, h, wok := jpegDimensions(largeBytes); !wok || w != 2400 || h != 1600 {
+		t.Fatalf("large preview dims = %dx%d (ok=%v), want 2400x1600", w, h, wok)
+	}
+
+	// 2. Fuji RAF direct offset seek.
+	emb := exifJPEG(t, binary.LittleEndian)
+	raf := make([]byte, 128)
+	copy(raf, "FUJIFILMCCD-RAW ")
+	binary.BigEndian.PutUint32(raf[84:88], 128)
+	binary.BigEndian.PutUint32(raf[88:92], uint32(len(emb)))
+	raf = append(raf, emb...)
+	raf = append(raf, make([]byte, 512<<10)...)
+	rafPath := filepath.Join(dir, "sample.raf")
+	if err := os.WriteFile(rafPath, raf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rafJPG, rafMeta, _, ok := fastRawPreview(context.Background(), rafPath, ".raf", 2048)
+	if !ok || rafMeta.Orientation != 6 {
+		t.Fatalf("fastRawPreview RAF failed: ok=%v meta=%+v", ok, rafMeta)
+	}
+	if w, h, wok := jpegDimensions(rafJPG); !wok || w != 80 || h != 40 {
+		t.Fatalf("RAF preview dims = %dx%d (ok=%v), want 80x40", w, h, wok)
+	}
+
+	// 3. Canon CR3 with PRVW box skipping large mdat.
+	box := func(typ string, payload []byte) []byte {
+		b := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+		copy(b[4:8], typ)
+		copy(b[8:], payload)
+		return b
+	}
+	prvwPayload := append(make([]byte, 16), jpegFixture(t, 320, 200)...)
+	prvwUUID := box("uuid", append(append([]byte(nil), cr3PreviewUUID...), box("PRVW", prvwPayload)...))
+	cr3 := append(box("ftyp", []byte("crx \x00\x00\x00\x01crx ")), prvwUUID...)
+	cr3 = append(cr3, box("mdat", make([]byte, 512<<10))...)
+	cr3Path := filepath.Join(dir, "sample.cr3")
+	if err := os.WriteFile(cr3Path, cr3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cr3JPG, _, _, ok := fastRawPreview(context.Background(), cr3Path, ".cr3", 2048)
+	if !ok {
+		t.Fatal("fastRawPreview CR3 failed")
+	}
+	if w, h, wok := jpegDimensions(cr3JPG); !wok || w != 320 || h != 200 {
+		t.Fatalf("CR3 preview dims = %dx%d (ok=%v), want 320x200", w, h, wok)
+	}
+}
+
+func TestNaturalCompareAndPerPathSignalIsolation(t *testing.T) {
+	if naturalCompare("IMG_2.JPG", "img_10.jpg") >= 0 {
+		t.Fatal("ASCII naturalCompare failed on IMG_2 vs img_10")
+	}
+	if naturalCompare("照片2.jpg", "照片10.jpg") >= 0 {
+		t.Fatal("Unicode naturalCompare failed on 照片2 vs 照片10")
+	}
+	if naturalCompare("DSC_002.JPG", "DSC_2.JPG") == 0 {
+		t.Fatal("naturalCompare did not break tie stably")
+	}
+
+	// Verify O(1) LRU promotes touched entry and per-path signal is isolated.
+	a := newApp()
+	k1 := imageKey{path: "a.jpg", large: true, edge: 2048}
+	k2 := imageKey{path: "b.jpg", large: true, edge: 2048}
+	k3 := imageKey{path: "c.jpg", large: true, edge: 2048}
+	a.putImage(k1, &imageEntry{bytes: 90 << 20})
+	a.putImage(k2, &imageEntry{bytes: 90 << 20})
+	// Touch k1 so k2 becomes the LRU tail.
+	a.touchImageEntry(a.images[k1])
+	a.putImage(k3, &imageEntry{bytes: 90 << 20})
+	a.trimImages(true, k3)
+	if a.images[k2] != nil || a.images[k1] == nil || a.images[k3] == nil {
+		t.Fatalf("LRU eviction evicted wrong entry: k1=%v k2=%v k3=%v", a.images[k1] != nil, a.images[k2] != nil, a.images[k3] != nil)
+	}
+
+	sigA := a.imagePathSignal("a.jpg")
+	sigB := a.imagePathSignal("b.jpg")
+	a.notifyImagePath("a.jpg")
+	if sigA.Peek() != 1 || sigB.Peek() != 0 {
+		t.Fatalf("per-path signal leaked: sigA=%d sigB=%d", sigA.Peek(), sigB.Peek())
+	}
+}

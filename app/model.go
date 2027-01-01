@@ -75,8 +75,11 @@ func (f filterState) active() bool {
 }
 
 func (f filterState) matches(p photo, picked map[string]bool) bool {
-	q := strings.ToLower(strings.TrimSpace(f.Query))
-	if q != "" && !strings.Contains(strings.ToLower(p.Name), q) {
+	return f.matchesPrepared(p, picked, strings.ToLower(strings.TrimSpace(f.Query)))
+}
+
+func (f filterState) matchesPrepared(p photo, picked map[string]bool, lowerQuery string) bool {
+	if lowerQuery != "" && !containsFold(p.Name, lowerQuery) {
 		return false
 	}
 	if f.Ext != "" && p.Ext != f.Ext {
@@ -95,6 +98,55 @@ func (f filterState) matches(p photo, picked map[string]bool) bool {
 		}
 	}
 	return true
+}
+
+// containsFold checks whether s contains lowerNeedle case-insensitively with
+// zero allocations for ASCII strings (nearly all camera filenames).
+func containsFold(s, lowerNeedle string) bool {
+	if len(lowerNeedle) == 0 {
+		return true
+	}
+	if isASCII(s) && isASCII(lowerNeedle) {
+		n := len(lowerNeedle)
+		if n > len(s) {
+			return false
+		}
+		first := lowerNeedle[0]
+		limit := len(s) - n
+		for i := 0; i <= limit; i++ {
+			if asciiLower(s[i]) != first {
+				continue
+			}
+			match := true
+			for j := 1; j < n; j++ {
+				if asciiLower(s[i+j]) != lowerNeedle[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(s), lowerNeedle)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 type isoRange struct {
@@ -170,15 +222,26 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 	if a.visibleValid && a.lastPhotosRev == photosRev && !pickedChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc {
 		return a.visible
 	}
-	out := make([]photo, 0, len(a.photos))
-	for _, p := range a.photos {
-		if f.matches(p, a.picked) {
-			out = append(out, p)
+	var out []photo
+	if !f.active() {
+		out = make([]photo, len(a.photos))
+		copy(out, a.photos)
+	} else {
+		lowerQuery := strings.ToLower(strings.TrimSpace(f.Query))
+		out = make([]photo, 0, len(a.photos))
+		for _, p := range a.photos {
+			if f.matchesPrepared(p, a.picked, lowerQuery) {
+				out = append(out, p)
+			}
 		}
 	}
 	a.sortPhotosWith(out, s, desc)
-	a.pruneImageCache(out)
-	a.visible, a.visibleValid = out, true
+	visIdx := make(map[string]int, len(out))
+	for i := range out {
+		visIdx[out[i].Path] = i
+	}
+	a.pruneImageCache(out, visIdx)
+	a.visible, a.visibleIndex, a.visibleValid = out, visIdx, true
 	a.lastPhotosRev, a.lastPickedRev = photosRev, pickedRev
 	a.lastFilter, a.lastSort, a.lastDescending = f, s, desc
 	return out
@@ -187,17 +250,18 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 // A filter can remove a large portion of the directory. Drop cached images
 // that cannot be shown in the new result. Ready images survive sorting;
 // pending work is canceled so the new viewport schedules its requests first.
-func (a *app) pruneImageCache(visible []photo) {
-	keep := make(map[string]bool, len(visible))
-	for _, p := range visible {
-		keep[p.Path] = true
+func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
+	if len(a.images) == 0 {
+		return
 	}
+	a.ensureImageIndex()
 	for key, entry := range a.images {
-		if !keep[key.path] || entry.pending {
+		_, keep := visibleIdx[key.path]
+		if !keep || entry.pending {
 			if entry.cancel != nil {
 				entry.cancel()
 			}
-			delete(a.images, key)
+			a.deleteImage(key)
 		}
 	}
 	// All queued requests belong to the previous viewport. Empty the queue
@@ -210,12 +274,15 @@ func (a *app) pruneImageCache(visible []photo) {
 // Running decoders notice cancellation; queued jobs are drained so the next
 // high-priority photo request can enter immediately.
 func (a *app) cancelPendingThumbnails() {
-	for key, entry := range a.images {
-		if !key.large && entry.pending {
-			if entry.cancel != nil {
-				entry.cancel()
+	if len(a.images) > 0 {
+		a.ensureImageIndex()
+		for key, entry := range a.images {
+			if !key.large && entry.pending {
+				if entry.cancel != nil {
+					entry.cancel()
+				}
+				a.deleteImage(key)
 			}
-			delete(a.images, key)
 		}
 	}
 	a.drainNormalQueue()
@@ -260,10 +327,76 @@ preload:
 	}
 }
 
-func (a *app) invalidatePhotos() { a.visibleValid = false }
+func (a *app) invalidatePhotos() {
+	a.visibleValid = false
+	a.photoIndexValid = false
+}
+
+func (a *app) ensurePhotoIndex() map[string]int {
+	if a.photoIndexValid && a.photoIndexLen == len(a.photos) && a.photoIndex != nil {
+		return a.photoIndex
+	}
+	idx := make(map[string]int, len(a.photos))
+	for i := range a.photos {
+		idx[a.photos[i].Path] = i
+	}
+	a.photoIndex = idx
+	a.photoIndexLen = len(a.photos)
+	a.photoIndexValid = true
+	return idx
+}
 
 func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
-	slices.SortStableFunc(items, func(x, y photo) int {
+	if len(items) < 2 {
+		return
+	}
+	// Precompute numeric EXIF sort keys once in O(N) instead of parsing strings
+	// inside the O(N log N) comparator, and sort compact index entries rather
+	// than swapping large photo structs on every comparison.
+	switch sort {
+	case sortPixels, sortISO, sortAperture, sortShutter, sortFocal:
+		type numericEntry struct {
+			idx int
+			val float64
+		}
+		entries := make([]numericEntry, len(items))
+		for i := range items {
+			entries[i] = numericEntry{idx: i, val: sortValue(items[i], sort)}
+		}
+		slices.SortStableFunc(entries, func(ex, ey numericEntry) int {
+			if (ex.val == 0) != (ey.val == 0) {
+				if ex.val == 0 {
+					return 1
+				}
+				return -1
+			}
+			n := cmp.Compare(ex.val, ey.val)
+			if n == 0 {
+				x, y := &items[ex.idx], &items[ey.idx]
+				n = naturalCompare(x.Name, y.Name)
+				if n == 0 {
+					n = strings.Compare(x.Path, y.Path)
+				}
+			}
+			if descending {
+				return -n
+			}
+			return n
+		})
+		ordered := make([]photo, len(items))
+		for i, e := range entries {
+			ordered[i] = items[e.idx]
+		}
+		copy(items, ordered)
+		return
+	}
+
+	order := make([]int, len(items))
+	for i := range items {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(ix, iy int) int {
+		x, y := &items[ix], &items[iy]
 		n := 0
 		// Missing EXIF values stay at the end in both directions.
 		switch sort {
@@ -289,15 +422,6 @@ func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
 				return -1
 			}
 			n = naturalCompare(x.Meta.Camera, y.Meta.Camera)
-		case sortPixels, sortISO, sortAperture, sortShutter, sortFocal:
-			xv, yv := sortValue(x, sort), sortValue(y, sort)
-			if (xv == 0) != (yv == 0) {
-				if xv == 0 {
-					return 1
-				}
-				return -1
-			}
-			n = cmp.Compare(xv, yv)
 		default:
 			n = naturalCompare(x.Name, y.Name)
 		}
@@ -312,6 +436,11 @@ func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
 		}
 		return n
 	})
+	ordered := make([]photo, len(items))
+	for i, idx := range order {
+		ordered[i] = items[idx]
+	}
+	copy(items, ordered)
 }
 
 func sortValue(p photo, s sortMode) float64 {
@@ -343,7 +472,53 @@ func sortValue(p photo, s sortMode) float64 {
 
 // Digit runs compare without conversion, so long camera sequence numbers
 // cannot overflow: image2 precedes image10, with a stable spelling fallback.
+// ASCII bytes are compared in a single zero-allocation pass; non-ASCII inputs
+// fall back to Unicode case-folding only when encountered.
 func naturalCompare(x, y string) int {
+	for i, j := 0, 0; i < len(x) || j < len(y); {
+		if i == len(x) {
+			return -1
+		}
+		if j == len(y) {
+			return 1
+		}
+		bx, by := x[i], y[j]
+		if bx >= 0x80 || by >= 0x80 {
+			return naturalCompareUnicode(x, y)
+		}
+		if isDigit(bx) && isDigit(by) {
+			ai, bj := i, j
+			for i < len(x) && isDigit(x[i]) {
+				i++
+			}
+			for j < len(y) && isDigit(y[j]) {
+				j++
+			}
+			for ai < i && x[ai] == '0' {
+				ai++
+			}
+			for bj < j && y[bj] == '0' {
+				bj++
+			}
+			if n := cmp.Compare(i-ai, j-bj); n != 0 {
+				return n
+			}
+			if n := strings.Compare(x[ai:i], y[bj:j]); n != 0 {
+				return n
+			}
+		} else {
+			cx, cy := asciiLower(bx), asciiLower(by)
+			if cx != cy {
+				return cmp.Compare(cx, cy)
+			}
+			i++
+			j++
+		}
+	}
+	return strings.Compare(x, y)
+}
+
+func naturalCompareUnicode(x, y string) int {
 	a, b := strings.ToLower(x), strings.ToLower(y)
 	for i, j := 0, 0; i < len(a) || j < len(b); {
 		if i == len(a) {
@@ -384,24 +559,30 @@ func (a *app) selectedPath() string {
 	return a.selectedPathSig.Peek()
 }
 
-func (a *app) currentVisibleIndex(items []photo) int {
-	path := a.selectedPathSig.Peek()
-	for i, p := range items {
-		if p.Path == path {
+func (a *app) visibleIndexForPath(items []photo, path string) int {
+	if len(items) == 0 || path == "" {
+		return -1
+	}
+	if a.visibleValid && len(a.visible) == len(items) && &a.visible[0] == &items[0] {
+		if idx, ok := a.visibleIndex[path]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range items {
+		if items[i].Path == path {
 			return i
 		}
 	}
 	return -1
 }
 
+func (a *app) currentVisibleIndex(items []photo) int {
+	return a.visibleIndexForPath(items, a.selectedPathSig.Peek())
+}
+
 func (a *app) currentVisibleIndexTracked(items []photo) int {
-	path := a.selectedPathSig.Get()
-	for i, p := range items {
-		if p.Path == path {
-			return i
-		}
-	}
-	return -1
+	return a.visibleIndexForPath(items, a.selectedPathSig.Get())
 }
 
 func (a *app) selectVisible(items []photo, n int) {
@@ -435,31 +616,24 @@ func (a *app) selectRelative(delta int) {
 	a.selectVisible(items, n+delta)
 }
 
-func (a *app) selectedPhoto() (photo, bool) {
-	path := a.selectedPathSig.Peek()
-	if path == "" {
+func (a *app) photoByPath(path string) (photo, bool) {
+	if path == "" || len(a.photos) == 0 {
 		return photo{}, false
 	}
-	for _, p := range a.photos {
-		if p.Path == path {
-			return p, true
-		}
+	idxMap := a.ensurePhotoIndex()
+	if i, ok := idxMap[path]; ok && i >= 0 && i < len(a.photos) {
+		return a.photos[i], true
 	}
 	return photo{}, false
 }
 
+func (a *app) selectedPhoto() (photo, bool) {
+	return a.photoByPath(a.selectedPathSig.Peek())
+}
+
 func (a *app) selectedPhotoTracked() (photo, bool) {
 	_ = a.photosRevSig.Get()
-	path := a.selectedPathSig.Get()
-	if path == "" {
-		return photo{}, false
-	}
-	for _, p := range a.photos {
-		if p.Path == path {
-			return p, true
-		}
-	}
-	return photo{}, false
+	return a.photoByPath(a.selectedPathSig.Get())
 }
 
 func (a *app) extensionOptions() []string {

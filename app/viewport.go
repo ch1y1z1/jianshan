@@ -20,6 +20,9 @@ type imageViewport struct {
 	touch                   bool
 	button, clicks          int
 	start, end, originalPan ui.Point
+	lastNotifiedPressed     bool
+	lastNotifiedBoxing      bool
+	lastNotifiedReady       bool
 }
 
 func (v *imageViewport) reset() {
@@ -106,12 +109,22 @@ func (v *imageViewport) fitSelection() {
 }
 
 func (a *app) notifyViewport() {
-	if a.viewer.el.Valid() {
-		a.viewer.el.Repaint()
+	v := &a.viewer
+	if v.el.Valid() {
+		v.el.Repaint()
 	}
-	a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
-	if p, ok := a.selectedPhoto(); ok && a.viewer.width > 0 && a.viewer.isZoomed() {
-		base := imageEdgeBucket(int(max(a.viewer.viewport.W, a.viewer.viewport.H) * 2))
+	ready := v.width > 0
+	// Only wake reactive UI subscribers (cursor, edge nav pass-through, zoom
+	// buttons) when interaction/readiness flags actually change; 120 Hz pan and
+	// scroll updates repaint the canvas directly with zero UI tree rebuilds.
+	if v.pressed != v.lastNotifiedPressed || v.boxing != v.lastNotifiedBoxing || ready != v.lastNotifiedReady {
+		v.lastNotifiedPressed = v.pressed
+		v.lastNotifiedBoxing = v.boxing
+		v.lastNotifiedReady = ready
+		a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
+	}
+	if p, ok := a.selectedPhoto(); ok && ready && v.isZoomed() {
+		base := imageEdgeBucket(int(max(v.viewport.W, v.viewport.H) * 2))
 		edge := a.zoomedPreviewEdge(p, min(base, platformMaxPreviewEdge()))
 		if edge > a.zoomEdgeSig.Peek() {
 			a.zoomEdgeSig.Set(edge)

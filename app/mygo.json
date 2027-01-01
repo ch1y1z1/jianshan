@@ -2,7 +2,7 @@
   "name": "见山",
   "identifier": "com.chiyizi.jianshan",
   "slug": "jianshan",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "out": "build",
   "macos": {
     "minimumSystemVersion": "13.0"
