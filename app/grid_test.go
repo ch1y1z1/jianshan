@@ -120,3 +120,58 @@ func TestGridWheelScrollAndScrollbarDrag(t *testing.T) {
 		t.Fatalf("Ctrl+wheel unexpectedly scrolled the grid: before=%+v after=%+v", posBeforeZoom, posAfterZoom)
 	}
 }
+
+func TestSingleToGridScrollsToSelectedPhoto(t *testing.T) {
+	a := newApp()
+	now := time.Now()
+	items := make([]photo, 0, 100)
+	for i := 1; i <= 100; i++ {
+		items = append(items, testPhoto(fmt.Sprintf("img_%03d.jpg", i), ".jpg", now))
+	}
+	seedPhotos(a, items...)
+	a.modeSig.Set(viewSingle)
+	tt := ui.NewTester(a.view, 1100, 560)
+
+	// Test four positions: top item (index 0), early-middle (would previously
+	// overshoot by cols), deep-middle (would previously exceed row count and
+	// drop back to top), and the very last item.
+	for _, target := range []struct {
+		idx         int
+		name        string
+		expectTopIn bool
+	}{
+		{0, "img_001.jpg", true},
+		{14, "img_015.jpg", false},
+		{64, "img_065.jpg", false},
+		{99, "img_100.jpg", false},
+	} {
+		a.modeSig.Set(viewSingle)
+		a.selectVisible(a.visiblePhotos(), target.idx)
+		tt.Frame()
+
+		// Switch from single view to grid view.
+		a.toggleGrid()
+		tt.Frame() // first layout computes real column count and fires AfterFrame
+		tt.Frame() // second layout applies ScrollTo(idx, Center)
+
+		bounds := a.gridEl.Bounds()
+		tile, ok := tt.Find(target.name)
+		if !ok {
+			t.Fatalf("target %s (idx %d) not visible after switching to grid", target.name, target.idx)
+		}
+		if tile.Y < bounds.Y-1 || tile.Y+tile.H > bounds.Y+bounds.H+1 {
+			t.Fatalf("target %s tile %+v outside grid viewport %+v", target.name, tile, bounds)
+		}
+		if !target.expectTopIn {
+			if _, topVisible := tt.Find("img_001.jpg"); topVisible && target.idx >= 50 {
+				t.Fatalf("grid stayed at top when switching to %s (idx %d)", target.name, target.idx)
+			}
+		}
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected owned writes: %v", w)
+	}
+}

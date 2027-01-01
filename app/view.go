@@ -788,6 +788,14 @@ func (a *app) edgeNavigation(c *ui.Context, right bool, label string, icon *ui.S
 
 func (a *app) gridView() {
 	size := a.gridSizeSig.Peek()
+	initialIdx := a.currentVisibleIndex(a.visiblePhotos())
+	// Defer initial ScrollTo until after the first layout pass computes the
+	// actual column count (g.cols): before layout, GridView defaults to 1
+	// column, so ScrollTo(idx) divides by 1 instead of cols and either gets
+	// dropped as out-of-range (leaving scroll at top) or lands on the wrong row.
+	// Holding thumbnail scheduling during that single measurement frame also
+	// avoids queueing row-0 decodes before jumping to initialIdx.
+	scrollReady := ui.NewSignal(initialIdx <= 0)
 	// Handle Ctrl+wheel / pinch on a wrapper Box rather than directly on
 	// GridView: calling OnScroll on a virtual container replaces its internal
 	// scroll handler, which breaks both wheel scrolling and scrollbar dragging.
@@ -820,6 +828,10 @@ func (a *app) gridView() {
 						s.Overflow(s.Clip),
 					).Children(func() {
 						ui.Dynamic(func() {
+							if !scrollReady.Get() {
+								ui.Text("…").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								return
+							}
 							_ = a.imageRevSig.Get()
 							_ = a.imagePathSignal(p.Path).Get()
 							bm, err, pending := a.image(p, false)
@@ -874,8 +886,22 @@ func (a *app) gridView() {
 	ui.Watch(a.gridSizeSig.Get, func(sz, _ float32) {
 		grid.CellSize(sz, sz-10)
 	})
-	if idx := a.currentVisibleIndex(a.visiblePhotos()); idx >= 0 {
-		grid.ScrollTo(idx, s.Center)
+	if initialIdx > 0 {
+		scrolled := false
+		ui.AfterFrame(func() {
+			if scrolled || !grid.Valid() {
+				return
+			}
+			b := grid.Bounds()
+			if b.W <= 0 || b.H <= 0 {
+				return
+			}
+			scrolled = true
+			if idx := a.currentVisibleIndex(a.visiblePhotos()); idx >= 0 {
+				grid.ScrollTo(idx, s.Center)
+			}
+			scrollReady.Set(true)
+		})
 	}
 }
 
