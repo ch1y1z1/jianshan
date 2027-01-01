@@ -424,7 +424,7 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 		if parentMeta.Orientation == 0 {
 			parentMeta.Orientation = p.Meta.Orientation
 		}
-		if parentMeta.Width > 0 && parentMeta.Height > 0 {
+		if thumbInfo.parentSOFWidth > 0 && thumbInfo.parentSOFHeight > 0 {
 			meta = parentMeta
 			hasMeta = true
 		}
@@ -432,7 +432,7 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 		orientation = resolveEmbeddedOrientation(
 			b.Dx(), b.Dy(),
 			previewOri, thumbInfo.ifd1Orientation,
-			parentMeta.Orientation, parentMeta.Width, parentMeta.Height,
+			parentMeta.Orientation, thumbInfo.parentSOFWidth, thumbInfo.parentSOFHeight,
 		)
 	case p.isRaw():
 		previewOri := parseJPEGMetadata(data, metadata{}).Orientation
@@ -445,7 +445,7 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 			}
 		} else {
 			rawMeta := p.Meta
-			if (previewOri < 2 || previewOri > 8) && (!p.MetaLoaded || rawMeta.Orientation == 0) {
+			if (previewOri < 2 || previewOri > 8) && !p.MetaLoaded {
 				if loaded, rawErr := readPhotoMetadata(p.Path, p.Ext); rawErr == nil {
 					rawMeta = loaded
 					meta = loaded
@@ -501,9 +501,14 @@ func resolveEmbeddedOrientation(imgW, imgH, previewOri, ifd1Ori, parentOri, pare
 			}
 			return parentOri
 		}
-		// Without parent dimensions, respect an explicit upright tag (1) when
-		// the decoded preview is already portrait.
-		if (previewOri == 1 || ifd1Ori == 1) && imgH > imgW {
+		// Without distinct parent dimensions, a preview that is already
+		// portrait was pre-rotated; do not rotate it back to landscape even
+		// if it carries no Orientation tag. For 1:1 square previews, honor an
+		// explicit upright tag (1).
+		if imgH > imgW {
+			return 1
+		}
+		if imgW == imgH && (previewOri == 1 || ifd1Ori == 1) {
 			return 1
 		}
 		return parentOri

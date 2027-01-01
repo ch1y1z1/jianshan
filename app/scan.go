@@ -9,6 +9,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,31 +127,49 @@ func metadataFromBytes(data []byte, ext string) metadata {
 
 // readSeekedMetadata handles valid files whose EXIF / IFD0 sits beyond the
 // initial bounded header read (e.g. a JPEG with large leading ICC/XMP segments,
-// a TIFF/DNG with IFD0 at the tail, a Fuji RAF with a later JPEG offset, or a
-// PNG/WebP with a trailing EXIF chunk) using tiny targeted seeks instead of
-// reading the entire file.
+// a Canon CR3 with trailing moov, a TIFF/DNG with IFD0 at the tail, a Fuji RAF
+// with a later JPEG offset, or a PNG/WebP with a trailing EXIF chunk) using tiny
+// targeted seeks instead of reading the entire file. It first checks the prefix
+// in memory so files without EXIF never incur a second os.Open.
 func readSeekedMetadata(path, ext string, prefix []byte, m metadata) metadata {
 	switch {
 	case ext == ".jpg" || ext == ".jpeg":
 		if int64(len(prefix)) < jpegHeaderReadLimit {
 			return m
 		}
-		return seekJPEGMetadata(path, m)
+		if resumeOff, ok := jpegPrefixNeedsSeek(prefix); ok {
+			return seekJPEGMetadata(path, resumeOff, m)
+		}
 	case ext == ".png":
 		if int64(len(prefix)) < rawHeaderReadLimit {
 			return m
 		}
-		return seekPNGMetadata(path, m)
+		if resumeOff, ok := pngPrefixNeedsSeek(prefix); ok {
+			return seekPNGMetadata(path, resumeOff, m)
+		}
 	case ext == ".webp":
 		if int64(len(prefix)) < rawHeaderReadLimit {
 			return m
 		}
-		return seekWebPMetadata(path, m)
+		if resumeOff, ok := webpPrefixNeedsSeek(prefix); ok {
+			return seekWebPMetadata(path, resumeOff, m)
+		}
 	case rawExtensions[ext] || ext == ".tif" || ext == ".tiff":
 		if bytes.HasPrefix(prefix, []byte("FUJIFILMCCD-RAW ")) && len(prefix) >= 92 {
 			off := int64(binary.BigEndian.Uint32(prefix[84:88]))
-			if off >= int64(len(prefix)) {
+			// Seek whenever the embedded JPEG either begins past the prefix or
+			// begins so close to the end that its APP1 header may be truncated.
+			if off >= 92 && int64(len(prefix))-off < jpegHeaderReadLimit {
 				return seekRAFMetadata(path, off, m)
+			}
+			return m
+		}
+		if len(prefix) >= 12 && string(prefix[4:8]) == "ftyp" {
+			if int64(len(prefix)) < rawHeaderReadLimit {
+				return m
+			}
+			if resumeOff, ok := cr3PrefixNeedsSeek(prefix); ok {
+				return seekCR3Metadata(path, resumeOff, m)
 			}
 			return m
 		}
@@ -166,38 +185,45 @@ func readSeekedMetadata(path, ext string, prefix []byte, m metadata) metadata {
 				ifd0 = binary.BigEndian.Uint32(prefix[4:8])
 			}
 			if (magic == 42 || magic == 85 || magic == 0x4f52 || magic == 0x5352) && int64(ifd0) >= int64(len(prefix)) {
-				return seekTIFFOrientation(path, little, int64(ifd0), m)
+				return seekTIFFOrientation(path, little, magic == 85, int64(ifd0), m)
 			}
 		}
 	}
 	return m
 }
 
-func seekJPEGMetadata(path string, m metadata) metadata {
+func seekJPEGMetadata(path string, startOff int64, m metadata) metadata {
 	f, err := os.Open(path)
 	if err != nil {
 		return m
 	}
 	defer f.Close()
-	var hdr [4]byte
-	if _, err := io.ReadFull(f, hdr[:2]); err != nil || hdr[0] != 0xff || hdr[1] != 0xd8 {
+	if startOff < 2 {
+		startOff = 2
+	}
+	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
 		return m
 	}
 	width, height := m.Width, m.Height
+	var hdr [4]byte
 	for range 128 {
-		b := make([]byte, 1)
-		if _, err := io.ReadFull(f, b); err != nil {
+		if _, err := io.ReadFull(f, hdr[:1]); err != nil {
 			break
 		}
-		if b[0] != 0xff {
-			continue
+		if hdr[0] != 0xff {
+			break
 		}
-		for b[0] == 0xff {
-			if _, err := io.ReadFull(f, b); err != nil {
+		fill := 0
+		for hdr[0] == 0xff {
+			fill++
+			if fill > 64 {
+				return m
+			}
+			if _, err := io.ReadFull(f, hdr[:1]); err != nil {
 				return m
 			}
 		}
-		marker := b[0]
+		marker := hdr[0]
 		if marker == 0xda || marker == 0xd9 {
 			break
 		}
@@ -221,7 +247,7 @@ func seekJPEGMetadata(path string, m metadata) metadata {
 				rem := min(payloadLen-6, jpegHeaderReadLimit)
 				buf := make([]byte, rem)
 				n, _ := io.ReadFull(f, buf)
-				m = parseTIFF(buf[:n], m)
+				m = parseTIFFPrimary(buf[:n], m)
 				break
 			}
 			if _, err := f.Seek(int64(payloadLen-6), io.SeekCurrent); err != nil {
@@ -239,18 +265,21 @@ func seekJPEGMetadata(path string, m metadata) metadata {
 	return m
 }
 
-func seekPNGMetadata(path string, m metadata) metadata {
+func seekPNGMetadata(path string, startOff int64, m metadata) metadata {
 	f, err := os.Open(path)
 	if err != nil {
 		return m
 	}
 	defer f.Close()
-	var sig [8]byte
-	if _, err := io.ReadFull(f, sig[:]); err != nil || string(sig[:]) != "\x89PNG\r\n\x1a\n" {
+	if startOff < 8 {
+		startOff = 8
+	}
+	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
 		return m
 	}
+	width, height := m.Width, m.Height
 	var hdr [8]byte
-	for range 512 {
+	for range 4096 {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
 			break
 		}
@@ -259,7 +288,8 @@ func seekPNGMetadata(path string, m metadata) metadata {
 		if chunkType == "eXIf" && length > 0 {
 			buf := make([]byte, min(length, jpegHeaderReadLimit))
 			n, _ := io.ReadFull(f, buf)
-			return parseTIFF(buf[:n], m)
+			m = parseTIFFPrimary(buf[:n], m)
+			break
 		}
 		if chunkType == "IEND" {
 			break
@@ -268,19 +298,25 @@ func seekPNGMetadata(path string, m metadata) metadata {
 			break
 		}
 	}
+	if width > 0 && height > 0 {
+		m.Width, m.Height = width, height
+	}
 	return m
 }
 
-func seekWebPMetadata(path string, m metadata) metadata {
+func seekWebPMetadata(path string, startOff int64, m metadata) metadata {
 	f, err := os.Open(path)
 	if err != nil {
 		return m
 	}
 	defer f.Close()
-	var riff [12]byte
-	if _, err := io.ReadFull(f, riff[:]); err != nil || string(riff[:4]) != "RIFF" || string(riff[8:12]) != "WEBP" {
+	if startOff < 12 {
+		startOff = 12
+	}
+	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
 		return m
 	}
+	width, height := m.Width, m.Height
 	var hdr [8]byte
 	for range 128 {
 		if _, err := io.ReadFull(f, hdr[:]); err != nil {
@@ -295,11 +331,102 @@ func seekWebPMetadata(path string, m metadata) metadata {
 			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
 				payload = payload[6:]
 			}
-			return parseTIFF(payload, m)
+			m = parseTIFFPrimary(payload, m)
+			break
 		}
 		if _, err := f.Seek(size+(size&1), io.SeekCurrent); err != nil {
 			break
 		}
+	}
+	if width > 0 && height > 0 {
+		m.Width, m.Height = width, height
+	}
+	return m
+}
+
+func seekCR3Metadata(path string, startOff int64, m metadata) metadata {
+	f, err := os.Open(path)
+	if err != nil {
+		return m
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return m
+	}
+	fileSize := st.Size()
+	readBoxHeader := func(pos, limit int64) (boxType string, payloadStart, boxEnd int64, ok bool) {
+		if pos < 0 || pos+8 > limit {
+			return "", 0, 0, false
+		}
+		if _, err := f.Seek(pos, io.SeekStart); err != nil {
+			return "", 0, 0, false
+		}
+		var hdr [16]byte
+		if _, err := io.ReadFull(f, hdr[:8]); err != nil {
+			return "", 0, 0, false
+		}
+		size := uint64(binary.BigEndian.Uint32(hdr[:4]))
+		boxType = string(hdr[4:8])
+		header := uint64(8)
+		if size == 1 {
+			if pos+16 > limit {
+				return "", 0, 0, false
+			}
+			if _, err := io.ReadFull(f, hdr[8:16]); err != nil {
+				return "", 0, 0, false
+			}
+			size = binary.BigEndian.Uint64(hdr[8:16])
+			header = 16
+		} else if size == 0 {
+			size = uint64(limit - pos)
+		}
+		if size < header || size > uint64(limit-pos) || size > uint64(math.MaxInt64) {
+			return "", 0, 0, false
+		}
+		return boxType, pos + int64(header), pos + int64(size), true
+	}
+
+	pos := max(int64(0), startOff)
+	for range 64 {
+		boxType, payloadStart, boxEnd, ok := readBoxHeader(pos, fileSize)
+		if !ok {
+			break
+		}
+		if boxType == "moov" {
+			childPos := payloadStart
+			for range 64 {
+				cType, cStart, cEnd, cok := readBoxHeader(childPos, boxEnd)
+				if !cok {
+					break
+				}
+				if cType == "uuid" && cEnd-cStart > 16 {
+					var u [16]byte
+					if _, err := io.ReadFull(f, u[:]); err == nil && bytes.Equal(u[:], cr3CanonUUID) {
+						metaPos := cStart + 16
+						for range 32 {
+							mType, mStart, mEnd, mok := readBoxHeader(metaPos, cEnd)
+							if !mok {
+								break
+							}
+							if mType == "CMT1" || mType == "CMT2" {
+								n := min(mEnd-mStart, jpegHeaderReadLimit)
+								if n > 0 {
+									buf := make([]byte, n)
+									if got, _ := io.ReadFull(f, buf); got > 0 {
+										m = parseTIFFPrimary(buf[:got], m)
+									}
+								}
+							}
+							metaPos = mEnd
+						}
+					}
+				}
+				childPos = cEnd
+			}
+			break
+		}
+		pos = boxEnd
 	}
 	return m
 }
@@ -321,7 +448,7 @@ func seekRAFMetadata(path string, off int64, m metadata) metadata {
 	return parseJPEGMetadata(buf[:n], m)
 }
 
-func seekTIFFOrientation(path string, little bool, ifdOff int64, m metadata) metadata {
+func seekTIFFOrientation(path string, little, isRW2 bool, ifdOff int64, m metadata) metadata {
 	f, err := os.Open(path)
 	if err != nil {
 		return m
@@ -335,7 +462,7 @@ func seekTIFFOrientation(path string, little bool, ifdOff int64, m metadata) met
 	if n < 2 {
 		return m
 	}
-	r := tiffReader{b: buf[:n], little: little}
+	r := tiffReader{b: buf[:n], little: little, isRW2: isRW2}
 	count := int(r.u16(0))
 	for i := 0; i < count; i++ {
 		entry := 2 + i*12
@@ -350,6 +477,14 @@ func seekTIFFOrientation(path string, little bool, ifdOff int64, m metadata) met
 		}
 		val := r.integer(entry+8, typ)
 		switch tag {
+		case 0x0002:
+			if isRW2 {
+				m.Width = max(m.Width, val)
+			}
+		case 0x0003:
+			if isRW2 {
+				m.Height = max(m.Height, val)
+			}
 		case 0x0112:
 			if m.Orientation == 0 {
 				m.Orientation = val

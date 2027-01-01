@@ -14,6 +14,8 @@ type jpegThumbnail struct {
 	data            []byte
 	ifd1Orientation int
 	parentMeta      metadata
+	parentSOFWidth  int
+	parentSOFHeight int
 }
 
 // readJPEGThumbnail reads the JPEG thumbnail stored in an EXIF IFD1. It only
@@ -90,10 +92,17 @@ func jpegThumbnailWithMetaFromData(data []byte) (jpegThumbnail, error) {
 		segment := data[i+2 : i+length]
 		if marker == 0xe1 && len(segment) >= 14 && bytes.Equal(segment[:6], []byte("Exif\x00\x00")) {
 			if thumb, ifd1Ori, ok := exifJPEGThumbnailInfo(segment[6:]); ok {
+				var sofW, sofH int
+				if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+					sofW, sofH = cfg.Width, cfg.Height
+				}
+				parentMeta := parseJPEGMetadata(data, metadata{Width: sofW, Height: sofH})
 				return jpegThumbnail{
 					data:            thumb,
 					ifd1Orientation: ifd1Ori,
-					parentMeta:      metadataFromBytes(data, ".jpg"),
+					parentMeta:      parentMeta,
+					parentSOFWidth:  sofW,
+					parentSOFHeight: sofH,
 				}, nil
 			}
 		}

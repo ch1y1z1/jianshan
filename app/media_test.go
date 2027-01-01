@@ -531,7 +531,222 @@ func TestTruncatedExifAndExtraFormatOrientations(t *testing.T) {
 	copy(eXIf[4:8], "eXIf")
 	copy(eXIf[8:], tiff8)
 	pngWithExif := append(append(append([]byte(nil), pb[:len(pb)-12]...), eXIf...), pb[len(pb)-12:]...)
-	if m := metadataFromBytes(pngWithExif, ".png"); m.Orientation != 8 {
-		t.Fatalf("PNG eXIf orientation = %d, want 8", m.Orientation)
+	if m := metadataFromBytes(pngWithExif, ".png"); m.Orientation != 8 || m.Width != 20 || m.Height != 10 {
+		t.Fatalf("PNG eXIf metadata = %+v, want Orientation=8 20x10", m)
+	}
+
+	// 3. Malformed CR3 with overflowing 64-bit extended box size must not panic.
+	malformedCR3 := append(box("ftyp", []byte("crx \x00\x00\x00\x01crx ")), []byte{
+		0x00, 0x00, 0x00, 0x01, 'f', 'r', 'e', 'e',
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8,
+	}...)
+	if m := metadataFromBytes(malformedCR3, ".cr3"); m.Orientation != 0 {
+		t.Fatalf("malformed CR3 returned unexpected orientation %d", m.Orientation)
+	}
+}
+
+func TestResolveEmbeddedOrientationEdgeCases(t *testing.T) {
+	// Missing parent dims + already-portrait preview without EXIF tag must not double-rotate.
+	if got := resolveEmbeddedOrientation(120, 160, 0, 0, 6, 0, 0); got != 1 {
+		t.Fatalf("pre-rotated portrait preview with missing parent dims got %d, want 1", got)
+	}
+	// Missing parent dims + unrotated landscape preview must rotate by parentOri.
+	if got := resolveEmbeddedOrientation(160, 120, 0, 0, 6, 0, 0); got != 6 {
+		t.Fatalf("unrotated landscape preview with missing parent dims got %d, want 6", got)
+	}
+	// 1:1 square thumbnail with explicit IFD1 Orientation=1 must honor 1.
+	if got := resolveEmbeddedOrientation(120, 120, 0, 1, 6, 1000, 1000); got != 1 {
+		t.Fatalf("square thumbnail with explicit IFD1=1 got %d, want 1", got)
+	}
+	// 1:1 square thumbnail without IFD1 orientation follows parentOri.
+	if got := resolveEmbeddedOrientation(120, 120, 0, 0, 6, 1000, 1000); got != 6 {
+		t.Fatalf("square thumbnail without IFD1 orientation got %d, want 6", got)
+	}
+}
+
+func TestJPEGIFD1DoesNotPollutePrimaryMetadata(t *testing.T) {
+	// Construct a JPEG where IFD0 has NO Orientation/Width/Height and IFD1
+	// carries thumbnail dims (160x120) and Orientation=6; APP1 must not leak
+	// IFD1 tags onto the primary image.
+	order := binary.LittleEndian
+	ifd0Off := 8
+	ifd1Off := ifd0Off + 2 + 12 + 4
+	tiff := make([]byte, ifd1Off+2+3*12+4)
+	copy(tiff, "II")
+	order.PutUint16(tiff[2:], 42)
+	order.PutUint32(tiff[4:], uint32(ifd0Off))
+	// IFD0: Make="TEST", next=ifd1Off
+	order.PutUint16(tiff[ifd0Off:], 1)
+	order.PutUint16(tiff[ifd0Off+2:], 0x010f)
+	order.PutUint16(tiff[ifd0Off+4:], 2)
+	order.PutUint32(tiff[ifd0Off+6:], 4)
+	copy(tiff[ifd0Off+10:ifd0Off+14], "ACM\x00")
+	order.PutUint32(tiff[ifd0Off+14:], uint32(ifd1Off))
+	// IFD1: Width=160, Height=120, Orientation=6
+	order.PutUint16(tiff[ifd1Off:], 3)
+	put := func(idx int, tag, typ uint16, val uint32) {
+		at := ifd1Off + 2 + idx*12
+		order.PutUint16(tiff[at:], tag)
+		order.PutUint16(tiff[at+2:], typ)
+		order.PutUint32(tiff[at+4:], 1)
+		if typ == 3 {
+			order.PutUint16(tiff[at+8:], uint16(val))
+		} else {
+			order.PutUint32(tiff[at+8:], val)
+		}
+	}
+	put(0, 0x0100, 4, 160)
+	put(1, 0x0101, 4, 120)
+	put(2, 0x0112, 3, 6)
+
+	app1 := append([]byte("Exif\x00\x00"), tiff...)
+	jpg := []byte{0xff, 0xd8, 0xff, 0xe1, byte((len(app1) + 2) >> 8), byte(len(app1) + 2)}
+	jpg = append(jpg, app1...)
+	m := parseJPEGMetadata(jpg, metadata{})
+	if m.Orientation != 0 || m.Width != 0 || m.Height != 0 || m.Camera != "ACM" {
+		t.Fatalf("IFD1 leaked into primary JPEG metadata: %+v", m)
+	}
+}
+
+func TestSeekedMetadataBeyondHeaderLimit(t *testing.T) {
+	dir := t.TempDir()
+	tiff8 := make([]byte, 26)
+	copy(tiff8, "II")
+	binary.LittleEndian.PutUint16(tiff8[2:], 42)
+	binary.LittleEndian.PutUint32(tiff8[4:], 8)
+	binary.LittleEndian.PutUint16(tiff8[8:], 1)
+	binary.LittleEndian.PutUint16(tiff8[10:], 0x0112)
+	binary.LittleEndian.PutUint16(tiff8[12:], 3)
+	binary.LittleEndian.PutUint32(tiff8[14:], 1)
+	binary.LittleEndian.PutUint16(tiff8[18:], 8)
+
+	// 1. JPEG with >64 KiB leading non-Exif APP2 segments before APP1 Exif.
+	app2Payload := make([]byte, 40000)
+	app2 := append([]byte{0xff, 0xe2, byte((len(app2Payload) + 2) >> 8), byte(len(app2Payload) + 2)}, app2Payload...)
+	app1Payload := append([]byte("Exif\x00\x00"), tiff8...)
+	app1 := append([]byte{0xff, 0xe1, byte((len(app1Payload) + 2) >> 8), byte(len(app1Payload) + 2)}, app1Payload...)
+	jpg := []byte{0xff, 0xd8}
+	jpg = append(jpg, app2...)
+	jpg = append(jpg, app2...)
+	jpg = append(jpg, app1...)
+	jpg = append(jpg, jpegFixture(t, 40, 20)[2:]...)
+	jpgPath := filepath.Join(dir, "late-exif.jpg")
+	if err := os.WriteFile(jpgPath, jpg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(jpgPath, ".jpg"); err != nil || m.Orientation != 8 {
+		t.Fatalf("late JPEG EXIF = %+v, err=%v", m, err)
+	}
+	// Plain JPEG >64 KiB without EXIF (SOS already in prefix) must not need seek.
+	plainNoExif := append(jpegFixture(t, 40, 20), make([]byte, 70<<10)...)
+	if _, needs := jpegPrefixNeedsSeek(plainNoExif[:jpegHeaderReadLimit]); needs {
+		t.Fatal("plain JPEG with SOS in prefix unnecessarily requested seek")
+	}
+
+	// 2. TIFF/DNG with IFD0 placed past rawHeaderReadLimit (256 KiB).
+	ifdOff := rawHeaderReadLimit + 4096
+	lateTiff := make([]byte, ifdOff+len(tiff8))
+	copy(lateTiff, "II")
+	binary.LittleEndian.PutUint16(lateTiff[2:], 42)
+	binary.LittleEndian.PutUint32(lateTiff[4:], uint32(ifdOff))
+	copy(lateTiff[ifdOff:], tiff8[8:])
+	tiffPath := filepath.Join(dir, "late-ifd0.dng")
+	if err := os.WriteFile(tiffPath, lateTiff, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(tiffPath, ".dng"); err != nil || m.Orientation != 8 {
+		t.Fatalf("late TIFF IFD0 = %+v, err=%v", m, err)
+	}
+
+	// 3. Canon CR3 with moov box placed after >256 KiB mdat.
+	box := func(typ string, payload []byte) []byte {
+		b := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+		copy(b[4:8], typ)
+		copy(b[8:], payload)
+		return b
+	}
+	cmt1 := box("CMT1", tiff8)
+	uuidBox := box("uuid", append(append([]byte(nil), cr3CanonUUID...), cmt1...))
+	cr3 := append(box("ftyp", []byte("crx \x00\x00\x00\x01crx ")), box("mdat", make([]byte, rawHeaderReadLimit+1024))...)
+	cr3 = append(cr3, box("moov", uuidBox)...)
+	cr3Path := filepath.Join(dir, "trailing-moov.cr3")
+	if err := os.WriteFile(cr3Path, cr3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(cr3Path, ".cr3"); err != nil || m.Orientation != 8 {
+		t.Fatalf("trailing CR3 moov = %+v, err=%v", m, err)
+	}
+
+	// 4. Fuji RAF with embedded JPEG starting near the end of 256 KiB prefix.
+	rafOff := rawHeaderReadLimit - 16
+	raf := make([]byte, rafOff)
+	copy(raf, "FUJIFILMCCD-RAW ")
+	emb := exifJPEG(t, binary.LittleEndian)
+	binary.BigEndian.PutUint32(raf[84:88], uint32(rafOff))
+	binary.BigEndian.PutUint32(raf[88:92], uint32(len(emb)))
+	raf = append(raf, emb...)
+	rafPath := filepath.Join(dir, "near-tail.raf")
+	if err := os.WriteFile(rafPath, raf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(rafPath, ".raf"); err != nil || m.Orientation != 6 {
+		t.Fatalf("near-tail RAF = %+v, err=%v", m, err)
+	}
+
+	// 5. PNG with eXIf chunk past 256 KiB.
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 20, 10)))
+	pb := pngBuf.Bytes()
+	fillerLen := rawHeaderReadLimit + 1024
+	filler := make([]byte, 8+fillerLen+4)
+	binary.BigEndian.PutUint32(filler[0:4], uint32(fillerLen))
+	copy(filler[4:8], "zTXt")
+	eXIf := make([]byte, 8+len(tiff8)+4)
+	binary.BigEndian.PutUint32(eXIf[0:4], uint32(len(tiff8)))
+	copy(eXIf[4:8], "eXIf")
+	copy(eXIf[8:], tiff8)
+	latePNG := append(append([]byte(nil), pb[:len(pb)-12]...), filler...)
+	latePNG = append(latePNG, eXIf...)
+	latePNG = append(latePNG, pb[len(pb)-12:]...)
+	pngPath := filepath.Join(dir, "late-exif.png")
+	if err := os.WriteFile(pngPath, latePNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(pngPath, ".png"); err != nil || m.Orientation != 8 || m.Width != 20 || m.Height != 10 {
+		t.Fatalf("late PNG eXIf = %+v, err=%v", m, err)
+	}
+
+	// 6. WebP with VP8X EXIF flag + "Exif\x00\x00" prefixed EXIF chunk past 256 KiB.
+	vp8x := make([]byte, 18)
+	copy(vp8x[0:4], "VP8X")
+	binary.LittleEndian.PutUint32(vp8x[4:8], 10)
+	vp8x[8] = 0x08 // EXIF flag
+	vp8Body := make([]byte, rawHeaderReadLimit+1024)
+	vp8Chunk := make([]byte, 8+len(vp8Body))
+	copy(vp8Chunk[0:4], "VP8 ")
+	binary.LittleEndian.PutUint32(vp8Chunk[4:8], uint32(len(vp8Body)))
+	exifData := append([]byte("Exif\x00\x00"), tiff8...)
+	exifChunk := make([]byte, 8+len(exifData))
+	copy(exifChunk[0:4], "EXIF")
+	binary.LittleEndian.PutUint32(exifChunk[4:8], uint32(len(exifData)))
+	copy(exifChunk[8:], exifData)
+	body := append(append(append([]byte("WEBP"), vp8x...), vp8Chunk...), exifChunk...)
+	lateWebP := make([]byte, 8+len(body))
+	copy(lateWebP[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(lateWebP[4:8], uint32(len(body)))
+	copy(lateWebP[8:], body)
+	webpPath := filepath.Join(dir, "late-exif.webp")
+	if err := os.WriteFile(webpPath, lateWebP, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := readPhotoMetadata(webpPath, ".webp"); err != nil || m.Orientation != 8 {
+		t.Fatalf("late WebP EXIF = %+v, err=%v", m, err)
+	}
+	// WebP without VP8X EXIF flag must not request seek.
+	vp8xNoFlag := append([]byte(nil), lateWebP[:rawHeaderReadLimit]...)
+	vp8xNoFlag[20] = 0
+	if _, needs := webpPrefixNeedsSeek(vp8xNoFlag); needs {
+		t.Fatal("WebP without VP8X EXIF flag unnecessarily requested seek")
 	}
 }
