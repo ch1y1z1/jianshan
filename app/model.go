@@ -487,8 +487,20 @@ func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
 			}
 			n = x.Meta.Captured.Compare(y.Meta.Captured)
 		case sortModified:
+			if x.StatPending != y.StatPending {
+				if x.StatPending {
+					return 1
+				}
+				return -1
+			}
 			n = x.Modified.Compare(y.Modified)
 		case sortSize:
+			if x.StatPending != y.StatPending {
+				if x.StatPending {
+					return 1
+				}
+				return -1
+			}
 			n = cmp.Compare(x.Size, y.Size)
 		case sortType:
 			n = strings.Compare(x.Ext, y.Ext)

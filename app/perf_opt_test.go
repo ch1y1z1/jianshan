@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -155,10 +157,13 @@ func TestReadPhotoMetadataWarmsRawIndexAndLazyStat(t *testing.T) {
 	if err := os.WriteFile(nefPath, makeRealisticNikonNEF(t, 512<<10), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// scanFolder should defer lstat (StatPending=true on d_type filesystems).
+	// scanFolder should defer lstat (StatPending=true on Unix/macOS/Android).
 	items, err := scanFolder(dir)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("scanFolder = %+v, err=%v", items, err)
+	}
+	if runtime.GOOS != "windows" && !items[0].StatPending {
+		t.Fatalf("scanFolder StatPending = false on %s, want true (deferred lstat)", runtime.GOOS)
 	}
 	meta, sz, mod, hasStat, err := readPhotoMetadataWithStat(nefPath, ".nef")
 	if err != nil || !hasStat || sz <= 0 || mod.IsZero() {
@@ -271,5 +276,154 @@ func TestThumbnailReleasePixelsWithAndDiskCache(t *testing.T) {
 	cache.Clear()
 	if _, ok := cache.Get(diskKey); ok {
 		t.Fatal("disk thumbnail cache Clear() did not remove entries")
+	}
+}
+
+func TestLazyStatSortPlacesPendingLastAndUpdatesOnBatch(t *testing.T) {
+	a := newApp()
+	defer a.cancel()
+	t1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	t3 := t2.Add(time.Hour)
+	p1 := testPhoto("a.jpg", ".jpg", time.Time{})
+	p1.Size = 0
+	p1.StatPending = true
+	p2 := testPhoto("b.jpg", ".jpg", t2)
+	p2.Size = 500
+	p2.StatPending = false
+	p3 := testPhoto("c.jpg", ".jpg", time.Time{})
+	p3.Size = 0
+	p3.StatPending = true
+	seedPhotos(a, p1, p2, p3)
+
+	// StatPending photos must sort last in both ascending and descending directions.
+	for _, sm := range []sortMode{sortSize, sortModified} {
+		a.sortSig.Set(sm)
+		for _, desc := range []bool{false, true} {
+			a.sortDescSig.Set(desc)
+			vis := a.visiblePhotos()
+			if len(vis) != 3 || vis[0].Path != p2.Path {
+				t.Fatalf("sort=%v desc=%v placed StatPending before known stat: got %s first", sm, desc, vis[0].Name)
+			}
+		}
+	}
+
+	// Applying background stat batch updates order cleanly.
+	a.sortSig.Set(sortSize)
+	a.sortDescSig.Set(true)
+	a.applyPhotoStatBatch(map[string]photoStat{
+		p1.Path: {size: 1200, modified: t3},
+		p3.Path: {size: 200, modified: t1},
+	})
+	vis := a.visiblePhotos()
+	if vis[0].Path != p1.Path || vis[1].Path != p2.Path || vis[2].Path != p3.Path {
+		t.Fatalf("sortSize desc after stat batch = [%s, %s, %s], want [a, b, c]", vis[0].Name, vis[1].Name, vis[2].Name)
+	}
+}
+
+func TestJPEGThumbnailAPP1Spanning64KiB(t *testing.T) {
+	base := makeLargePortraitJPEG(t, 1200, 800, 6)
+	// Insert a 64000-byte APP2 padding segment right after SOI so APP1 starts
+	// inside the first 64 KiB (with >1 KiB left before 65536) while its IFD1
+	// thumbnail tail crosses the 64 KiB boundary.
+	padLen := 64000
+	var framed bytes.Buffer
+	framed.Write(base[:2])
+	framed.Write([]byte{0xff, 0xe2})
+	var segLen [2]byte
+	binary.BigEndian.PutUint16(segLen[:], uint16(padLen+2))
+	framed.Write(segLen[:])
+	framed.Write(make([]byte, padLen))
+	framed.Write(base[2:])
+	data := framed.Bytes()
+
+	if len(data) <= jpegHeaderReadLimit {
+		t.Fatalf("synthetic JPEG too small: %d bytes", len(data))
+	}
+	if !jpegThumbPrefixNeedsMore(data[:jpegHeaderReadLimit]) {
+		t.Fatal("jpegThumbPrefixNeedsMore returned false for APP1 spanning 64 KiB boundary")
+	}
+
+	path := filepath.Join(t.TempDir(), "spanning_app1.jpg")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	thumb, err := readJPEGThumbnailWithMeta(context.Background(), path)
+	if err != nil || len(thumb.data) < 100 || thumb.parentMeta.Orientation != 6 {
+		t.Fatalf("readJPEGThumbnailWithMeta failed across 64 KiB APP1: err=%v len=%d ori=%d",
+			err, len(thumb.data), thumb.parentMeta.Orientation)
+	}
+
+	thumb2, fullData, usedThumb, sz, _, hasStat, err := readJPEGThumbnailOrFull(context.Background(), path, 64<<20)
+	if err != nil || !usedThumb || fullData != nil || !hasStat || sz != int64(len(data)) || len(thumb2.data) < 100 || thumb2.parentMeta.Orientation != 6 {
+		t.Fatalf("readJPEGThumbnailOrFull fell back to full read across 64 KiB APP1: usedThumb=%v fullLen=%d err=%v ori=%d",
+			usedThumb, len(fullData), err, thumb2.parentMeta.Orientation)
+	}
+}
+
+func TestGPUScaledBitmapSatisfiesHigherEdgeCacheLookup(t *testing.T) {
+	a := newApp()
+	defer a.cancel()
+	p := testPhoto("upright_3000.jpg", ".jpg", time.Now())
+	bm := ui.NewBitmap(image.NewNRGBA(image.Rect(0, 0, 3000, 2000)))
+	key := imageKey{path: p.Path, large: true, edge: 2048}
+	a.putImage(key, &imageEntry{key: key, bitmap: bm, bytes: 3000 * 2000 * 4})
+
+	if got := a.cachedImageAtLeast(p, true, 2560); got != bm {
+		t.Fatal("cachedImageAtLeast(2560) missed GPU-scaled 3000x2000 bitmap")
+	}
+	if got := a.cachedImageAtLeast(p, true, imageEdgeBucket(3000)); got != bm {
+		t.Fatal("cachedImageAtLeast(3072) missed GPU-scaled 3000x2000 bitmap")
+	}
+	if got := a.cachedImageAtLeast(p, true, 3328); got != nil {
+		t.Fatal("cachedImageAtLeast(3328) should miss 3000x2000 bitmap")
+	}
+
+	requested := false
+	a.onImageRequest = func(string, bool) { requested = true }
+	gotBM, err, pending := a.requestImage(p, true, false, true, true, imageEdgeBucket(3000))
+	if gotBM != bm || err != nil || pending || requested {
+		t.Fatalf("requestImage(3072) did not reuse GPU-scaled bitmap: bm=%v err=%v pending=%v requested=%v",
+			gotBM == bm, err, pending, requested)
+	}
+}
+
+func TestThumbnailDiskCacheAsyncClearAndStaleGen(t *testing.T) {
+	cache := newThumbDiskCache(filepath.Join(t.TempDir(), "thumbs"), 64<<10)
+	sample := makeLargePortraitJPEG(t, 120, 80, 1)
+	k1 := thumbCacheKey("/tmp/a.nef", 1024, 1, thumbnailEdge)
+	k2 := thumbCacheKey("/tmp/b.nef", 1024, 2, thumbnailEdge)
+
+	staleGen := cache.clearGen.Load()
+	cache.PutAsync(k1, sample)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := cache.Get(k1); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := cache.Get(k1); !ok {
+		t.Fatal("PutAsync did not persist k1")
+	}
+
+	// ClearAsync must bump generation and remove files off-thread.
+	cache.ClearAsync()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := cache.Get(k1); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := cache.Get(k1); ok {
+		t.Fatal("ClearAsync did not remove k1")
+	}
+
+	// A stale job carrying pre-clear generation must be ignored by writeOne.
+	cache.writeOne(thumbWriteJob{key: k2, data: sample, gen: staleGen})
+	if _, ok := cache.Get(k2); ok {
+		t.Fatal("stale-generation write resurrected entry after ClearAsync")
 	}
 }

@@ -241,6 +241,7 @@ func (a *app) togglePhotoRating(path string, rating uint8) {
 // active (or Shift was held), handling the case where mutating the mark caused
 // the current photo to leave the active filter smoothly.
 func (a *app) advanceAfterCull(prevItems []photo, prevIdx int) {
+	a.navDir = 1
 	nextItems := a.visiblePhotos()
 	if len(nextItems) == 0 {
 		a.selectVisible(nextItems, 0)

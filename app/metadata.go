@@ -270,6 +270,48 @@ func jpegPrefixNeedsSeek(data []byte) (int64, bool) {
 	return int64(len(data)), true
 }
 
+// jpegThumbPrefixNeedsMore reports whether a 64 KiB prefix may still contain
+// an EXIF IFD1 thumbnail past the boundary (unlike jpegPrefixNeedsSeek, an APP1
+// segment whose IFD0 fits inside 64 KiB still needs more bytes when its tail —
+// where IFD1 thumbnail bytes sit — spans past 64 KiB).
+func jpegThumbPrefixNeedsMore(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return false
+	}
+	for i := 2; i < len(data); {
+		if data[i] != 0xff {
+			i++
+			continue
+		}
+		for i < len(data) && data[i] == 0xff {
+			i++
+		}
+		if i >= len(data) {
+			return true
+		}
+		marker := data[i]
+		i++
+		if marker == 0xda || marker == 0xd9 {
+			return false
+		}
+		if marker >= 0xd0 && marker <= 0xd7 || marker == 0x01 {
+			continue
+		}
+		if i+2 > len(data) {
+			return true
+		}
+		length := int(binary.BigEndian.Uint16(data[i : i+2]))
+		if length < 2 {
+			return false
+		}
+		if length > len(data)-i {
+			return true
+		}
+		i += length
+	}
+	return true
+}
+
 func pngPrefixNeedsSeek(data []byte) (int64, bool) {
 	const pngSig = "\x89PNG\r\n\x1a\n"
 	if len(data) < len(pngSig) || string(data[:len(pngSig)]) != pngSig {

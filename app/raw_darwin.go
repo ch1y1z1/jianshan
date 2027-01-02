@@ -28,6 +28,9 @@ var (
 	imageIOOnce sync.Once
 	imageIOOK   bool
 
+	objcAutoreleasePoolPush func() uintptr
+	objcAutoreleasePoolPop  func(pool uintptr)
+
 	cfURLCreateFromFSRep   func(alloc uintptr, buf *byte, bufLen int64, isDir bool) uintptr
 	cfDataCreateMutable    func(alloc uintptr, cap int64) uintptr
 	cfDataGetLength        func(data uintptr) int64
@@ -61,8 +64,21 @@ func loadDerefSymbol(lib uintptr, name string) (uintptr, error) {
 	return **(**uintptr)(unsafe.Pointer(&p)), nil
 }
 
+func registerLibFuncErr(fptr any, lib uintptr, name string) bool {
+	sym, err := purego.Dlsym(lib, name)
+	if err != nil {
+		return false
+	}
+	purego.RegisterFunc(fptr, sym)
+	return true
+}
+
 func initDarwinImageIO() bool {
 	imageIOOnce.Do(func() {
+		libObjC, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_GLOBAL|purego.RTLD_NOW)
+		if err != nil {
+			return
+		}
 		libCF, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_GLOBAL|purego.RTLD_NOW)
 		if err != nil {
 			return
@@ -100,20 +116,23 @@ func initDarwinImageIO() bool {
 			return
 		}
 
-		purego.RegisterLibFunc(&cfURLCreateFromFSRep, libCF, "CFURLCreateFromFileSystemRepresentation")
-		purego.RegisterLibFunc(&cfDataCreateMutable, libCF, "CFDataCreateMutable")
-		purego.RegisterLibFunc(&cfDataGetLength, libCF, "CFDataGetLength")
-		purego.RegisterLibFunc(&cfDataGetBytePtr, libCF, "CFDataGetBytePtr")
-		purego.RegisterLibFunc(&cfDictionaryCreate, libCF, "CFDictionaryCreate")
-		purego.RegisterLibFunc(&cfNumberCreate, libCF, "CFNumberCreate")
-		purego.RegisterLibFunc(&cfStringCreateWithCStr, libCF, "CFStringCreateWithCString")
-		purego.RegisterLibFunc(&cfRelease, libCF, "CFRelease")
-
-		purego.RegisterLibFunc(&cgImageSourceCreateWithURL, libIIO, "CGImageSourceCreateWithURL")
-		purego.RegisterLibFunc(&cgImageSourceCreateThumbnailAtIndex, libIIO, "CGImageSourceCreateThumbnailAtIndex")
-		purego.RegisterLibFunc(&cgImageDestCreateWithData, libIIO, "CGImageDestinationCreateWithData")
-		purego.RegisterLibFunc(&cgImageDestAddImage, libIIO, "CGImageDestinationAddImage")
-		purego.RegisterLibFunc(&cgImageDestFinalize, libIIO, "CGImageDestinationFinalize")
+		if !registerLibFuncErr(&objcAutoreleasePoolPush, libObjC, "objc_autoreleasePoolPush") ||
+			!registerLibFuncErr(&objcAutoreleasePoolPop, libObjC, "objc_autoreleasePoolPop") ||
+			!registerLibFuncErr(&cfURLCreateFromFSRep, libCF, "CFURLCreateFromFileSystemRepresentation") ||
+			!registerLibFuncErr(&cfDataCreateMutable, libCF, "CFDataCreateMutable") ||
+			!registerLibFuncErr(&cfDataGetLength, libCF, "CFDataGetLength") ||
+			!registerLibFuncErr(&cfDataGetBytePtr, libCF, "CFDataGetBytePtr") ||
+			!registerLibFuncErr(&cfDictionaryCreate, libCF, "CFDictionaryCreate") ||
+			!registerLibFuncErr(&cfNumberCreate, libCF, "CFNumberCreate") ||
+			!registerLibFuncErr(&cfStringCreateWithCStr, libCF, "CFStringCreateWithCString") ||
+			!registerLibFuncErr(&cfRelease, libCF, "CFRelease") ||
+			!registerLibFuncErr(&cgImageSourceCreateWithURL, libIIO, "CGImageSourceCreateWithURL") ||
+			!registerLibFuncErr(&cgImageSourceCreateThumbnailAtIndex, libIIO, "CGImageSourceCreateThumbnailAtIndex") ||
+			!registerLibFuncErr(&cgImageDestCreateWithData, libIIO, "CGImageDestinationCreateWithData") ||
+			!registerLibFuncErr(&cgImageDestAddImage, libIIO, "CGImageDestinationAddImage") ||
+			!registerLibFuncErr(&cgImageDestFinalize, libIIO, "CGImageDestinationFinalize") {
+			return
+		}
 
 		utiBytes := []byte("public.jpeg\x00")
 		cfJPEGUTI = cfStringCreateWithCStr(0, &utiBytes[0], cfStringEncodingUTF8)
@@ -135,6 +154,13 @@ func imageIORawPreview(ctx context.Context, path string, maxEdge int) ([]byte, e
 	if !initDarwinImageIO() {
 		return nil, errors.New("ImageIO unavailable")
 	}
+	// ImageIO / RawCamera allocates Objective-C autoreleased objects internally;
+	// Go worker OS threads have no Cocoa RunLoop, so lock the thread and drain
+	// an explicit @autoreleasepool per call to prevent native memory leaks.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := objcAutoreleasePoolPush()
+	defer objcAutoreleasePoolPop(pool)
 	if maxEdge <= 0 {
 		maxEdge = imageIOMaxPreviewEdge
 	}

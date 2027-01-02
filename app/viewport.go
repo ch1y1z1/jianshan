@@ -288,15 +288,12 @@ func (a *app) photoCanvas(c *ui.Context) {
 				return s.CursorGrab
 			}
 		}),
-	).Focusable().Ref(&v.el).Label("图片预览").Description("双击返回网格或缩放；滚轮或双指捏合缩放；拖动平移；按住 Ctrl 拖框放大")
+	).TabStop(false).Ref(&v.el).Label("图片预览").Description("双击返回网格或缩放；滚轮或双指捏合缩放；拖动平移；按住 Ctrl 拖框放大")
 	canvas.OnPointer(func(ev ui.PointerEvent) {
 		a.photoPointer(ev)
 	})
 	canvas.OnScroll(a.photoScroll)
 	canvas.OnPinch(a.photoPinch)
-	if !c.FocusTakesText() && !a.settingsOpenSig.Peek() && !a.folderBrowserOpenSig.Peek() {
-		canvas.Focus()
-	}
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		bm := a.currentBitmap
 		if bm == nil {

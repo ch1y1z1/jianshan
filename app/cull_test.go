@@ -249,15 +249,31 @@ func TestMacOSShiftDigitPhysicalKeyAndFilterAdvance(t *testing.T) {
 	seedPhotos(a, p1, p2, p3, p4)
 
 	// P1-1: macOS AppKit delivers Shift+1..5 as KeyUnknown + Physical Key1..Key5.
-	if !a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key5, Mods: ui.Shift}, false) {
+	if !a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key5, Mods: ui.Shift}, false, false, false) {
 		t.Fatal("handleShiftedPhysicalKey did not take Shift+5")
 	}
 	if a.photoRating(p1.Path) != 5 || a.selectedPath() != p2.Path {
 		t.Fatalf("macOS Shift+5 failed: rating=%d sel=%q", a.photoRating(p1.Path), a.selectedPath())
 	}
-	// When focus takes text (e.g. search field), do not intercept.
-	if a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key4, Mods: ui.Shift}, true) {
+	// When focus takes text, is inside an overlay, or narrow info sheet is open, do not intercept.
+	if a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key4, Mods: ui.Shift}, true, false, false) {
 		t.Fatal("handleShiftedPhysicalKey intercepted while focusTakesText=true")
+	}
+	if a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key4, Mods: ui.Shift}, false, true, false) {
+		t.Fatal("handleShiftedPhysicalKey intercepted while focusInOverlay=true")
+	}
+	if a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key4, Mods: ui.Shift}, false, false, true) {
+		t.Fatal("handleShiftedPhysicalKey intercepted while narrowInfoOpen=true")
+	}
+
+	// P2-6: advanceAfterCull must reset navDir to +1 even after looking backward.
+	a.selectRelative(-1)
+	if a.navDir != -1 {
+		t.Fatalf("navDir after selectRelative(-1) = %d, want -1", a.navDir)
+	}
+	a.togglePickCurrentAdvance(true)
+	if a.navDir != 1 {
+		t.Fatalf("navDir after advanceAfterCull = %d, want 1", a.navDir)
 	}
 
 	// P1-2: Removing current photo under active filter advances to neighbor (NOT index 0),
@@ -412,5 +428,56 @@ func TestFilterPanelMutualExclusionToolsBarAndLayouts(t *testing.T) {
 	a.pruneImageCache(nil, map[string]int{}, false)
 	if len(a.jobs) != 0 {
 		t.Fatalf("pruneImageCache left %d stale jobs in queue when a.images was empty", len(a.jobs))
+	}
+}
+
+func TestRootFocusResilienceAndReactiveStarTheme(t *testing.T) {
+	a := newApp()
+	defer a.cancel()
+	now := time.Now()
+	p1 := testPhoto("01.jpg", ".jpg", now)
+	p2 := testPhoto("02.jpg", ".jpg", now.Add(time.Minute))
+	p3 := testPhoto("03.jpg", ".jpg", now.Add(2*time.Minute))
+	seedPhotos(a, p1, p2, p3)
+	a.setPhotoRating(p1.Path, 5)
+	a.setPhotoFlag(p2.Path, flagRejected)
+	a.setMinRatingFilter(4)
+	a.infoOpenSig.Set(true)
+	a.setThemeMode(2) // follow system
+
+	tt := ui.NewTester(a.view, 1100, 720)
+	defer tt.Close()
+	tt.Frame()
+
+	// Toggle system appearance between light and dark while ★4+ filter & info
+	// panel are visible; reactive star/reject colors must track without warnings.
+	tt.SetDark(false)
+	tt.Frame()
+	tt.SetDark(true)
+	tt.Frame()
+	a.setMinRatingFilter(0)
+	tt.Frame()
+
+	// Click blank space on the bottom/info area, then switch grid -> single so
+	// grid unmounts; AfterFrame must keep root focused without focus theft or warnings.
+	tt.ClickAt(ui.Point{X: 1080, Y: 700})
+	tt.Frame()
+	a.toggleGrid()
+	tt.Frame()
+	a.toggleGrid()
+	tt.Frame()
+	tt.Frame()
+
+	// Shortcuts still work cleanly after grid unmount and blank-area click.
+	tt.Key(0, ui.KeyP)
+	tt.Frame()
+	if !a.isPicked(p1.Path) {
+		t.Fatal("KeyP failed after clicking blank area and returning from grid")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected owned writes: %v", w)
 	}
 }

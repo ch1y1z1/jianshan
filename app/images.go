@@ -358,8 +358,11 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	bestEdge := int(^uint(0) >> 1)
 	var ready *imageEntry
 	for cachedKey, entry := range a.imagesByPath[p.Path] {
-		if cachedKey.large == large && !entry.pending && entry.bitmap != nil && cachedKey.edge >= edge && cachedKey.edge < bestEdge {
-			bestEdge, ready = cachedKey.edge, entry
+		if cachedKey.large == large && !entry.pending && entry.bitmap != nil {
+			eff := effectiveCachedEdge(cachedKey, entry)
+			if eff >= edge && eff < bestEdge {
+				bestEdge, ready = eff, entry
+			}
 		}
 	}
 	if ready != nil {
@@ -489,13 +492,31 @@ func (a *app) cachedImage(p photo, large bool) *ui.Bitmap {
 	return best.bitmap
 }
 
+// effectiveCachedEdge returns the effective edge bucket satisfied by a cached
+// entry, accounting for GPU-scaled upright bitmaps whose decoded dimensions
+// exceed the originally requested bucket (so 350ms full-res preheat and mild
+// zoom reuse the existing bitmap instead of decoding a duplicate).
+func effectiveCachedEdge(key imageKey, entry *imageEntry) int {
+	edge := key.edge
+	if entry != nil && entry.bitmap != nil {
+		bw, bh := entry.bitmap.Size()
+		if m := max(bw, bh); m > edge {
+			edge = imageEdgeBucket(m)
+		}
+	}
+	return edge
+}
+
 func (a *app) cachedImageAtLeast(p photo, large bool, edge int) *ui.Bitmap {
 	a.ensureImageIndex()
 	bestEdge := int(^uint(0) >> 1)
 	var best *imageEntry
 	for key, entry := range a.imagesByPath[p.Path] {
-		if key.large == large && key.edge >= edge && !entry.pending && entry.bitmap != nil && key.edge < bestEdge {
-			bestEdge, best = key.edge, entry
+		if key.large == large && !entry.pending && entry.bitmap != nil {
+			eff := effectiveCachedEdge(key, entry)
+			if eff >= edge && eff < bestEdge {
+				bestEdge, best = eff, entry
+			}
 		}
 	}
 	if best == nil {

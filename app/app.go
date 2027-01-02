@@ -648,9 +648,9 @@ func (a *app) loadFolderAsync(path string) {
 				return
 			}
 			// If reloading the same folder while the user made live culling edits
-			// during the async scan, keep the newer in-memory marks instead of
-			// overwriting them with the slightly earlier disk snapshot.
-			if a.dir != "" && canonicalFolderKey(dir) == canonicalFolderKey(a.dir) && a.hasAnyCullMarks() {
+			// (including clearing all marks) during the async scan, keep the newer
+			// in-memory state instead of resurrecting the slightly earlier disk snapshot.
+			if a.dir != "" && canonicalFolderKey(dir) == canonicalFolderKey(a.dir) {
 				loadedCull = a.snapshotFolderCull()
 			}
 			a.setPhotosWithCull(dir, photos, selectedPath, loadedCull)

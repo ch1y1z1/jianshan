@@ -50,11 +50,7 @@ func (a *app) view() {
 		}
 	})
 
-	ui.AfterFrame(func() {
-		a.flushPendingWakes()
-		a.flushPendingPixelReleases()
-	})
-
+	var root ui.Element
 	narrow := ui.NewMemo(func() bool {
 		w := c.Size().Get().Width
 		return w > 0 && w < 760
@@ -78,16 +74,29 @@ func (a *app) view() {
 		return stageW < 760
 	})
 
-	root := ui.Column().Style(
+	ui.AfterFrame(func() {
+		a.flushPendingWakes()
+		a.flushPendingPixelReleases()
+		// If a focused descendant unmounted (e.g. leaving grid view or closing a
+		// banner) and no overlay holds focus, silently return focus to root so
+		// macOS Shift+1..5 / Shift+= physical-key handling stays active.
+		if root.Valid() && !root.FocusWithin() && !c.FocusInOverlay() &&
+			!a.settingsOpenSig.Peek() && !a.folderBrowserOpenSig.Peek() &&
+			!(narrow.Peek() && a.infoOpenSig.Peek()) {
+			root.Focus(ui.FocusOptions{NoRing: true, PreventScroll: true})
+		}
+	})
+
+	root = ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(s.Palette.Background),
-	).OnFileDrop(func(files []string) {
+	).TabStop(false).AutoFocus(ui.FocusOptions{NoRing: true}).OnFileDrop(func(files []string) {
 		if len(files) > 0 {
 			a.loadFolderAsync(files[0])
 		}
 	}).OnKey(func(k ui.KeyEvent) bool {
-		return a.handleShiftedPhysicalKey(k, c.FocusTakesText())
+		return a.handleShiftedPhysicalKey(k, c.FocusTakesText(), c.FocusInOverlay(), narrow.Peek() && a.infoOpenSig.Peek())
 	})
 
 	root.Children(func() {
@@ -270,11 +279,11 @@ func (a *app) view() {
 	})
 }
 
-func (a *app) handleShiftedPhysicalKey(k ui.KeyEvent, focusTakesText bool) bool {
+func (a *app) handleShiftedPhysicalKey(k ui.KeyEvent, focusTakesText, focusInOverlay, narrowInfoOpen bool) bool {
 	// On macOS, AppKit's charactersIgnoringModifiers still applies Shift to
 	// digits/punctuation ("!@#$%", "+"), so MyGo delivers KeyUnknown with the
 	// physical key position instead of matching ui.Shortcut(Shift, Key1..5).
-	if focusTakesText || a.settingsOpenSig.Peek() || a.folderBrowserOpenSig.Peek() {
+	if focusTakesText || focusInOverlay || narrowInfoOpen || a.settingsOpenSig.Peek() || a.folderBrowserOpenSig.Peek() {
 		return false
 	}
 	if k.Key == ui.KeyUnknown && k.Mods == ui.Shift {
@@ -289,6 +298,20 @@ func (a *app) handleShiftedPhysicalKey(k ui.KeyEvent, focusTakesText bool) bool 
 		}
 	}
 	return false
+}
+
+func starGoldColor(c *ui.Context) s.Color {
+	if c != nil && !c.Theme().Dark {
+		return s.Hex("#8c6612")
+	}
+	return s.Hex("#d7be82")
+}
+
+func rejectRedColor(c *ui.Context) s.Color {
+	if c != nil && !c.Theme().Dark {
+		return s.Hex("#b84444")
+	}
+	return s.Hex("#d97a7a")
 }
 
 func makeDarkTheme() *ui.Theme {
@@ -1134,6 +1157,7 @@ func (a *app) edgeNavigation(c *ui.Context, right bool, label string, icon *ui.S
 }
 
 func (a *app) gridView() {
+	c := ui.Current()
 	size := a.gridSizeSig.Peek()
 	initialIdx := a.currentVisibleIndex(a.visiblePhotos())
 	// Defer initial ScrollTo until after the first layout pass computes the
@@ -1256,7 +1280,7 @@ func (a *app) gridView() {
 							ui.Text(func() string {
 								_ = a.cullPathSignal(p.Path).Get()
 								return strings.Repeat("★", int(a.photoRating(p.Path)))
-							}).Style(s.FontSize(10), s.TextColor(s.Hex("#d7be82")), s.NoWrap(true), s.Shrink(0))
+							}).Style(s.FontSize(10), s.TextColor(func() s.Color { return starGoldColor(c) }), s.NoWrap(true), s.Shrink(0))
 						})
 					})
 				})
@@ -1352,6 +1376,7 @@ func (a *app) gridView() {
 }
 
 func (a *app) infoPanel() {
+	c := ui.Current()
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
 		ui.Column().Style(s.Padding(20, 18), s.Gap(16)).Selectable().Children(func() {
 			ui.Text("照片信息").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
@@ -1381,13 +1406,13 @@ func (a *app) infoPanel() {
 						flagColor = s.Palette.Accent
 					case flagRejected:
 						flagLabel = "✕ 已排除"
-						flagColor = s.Hex("#d97a7a")
+						flagColor = rejectRedColor(c)
 					}
 					ratingLabel := "未评分"
 					ratingColor := s.Palette.TextMuted
 					if rating > 0 {
 						ratingLabel = strings.Repeat("★", int(rating)) + strings.Repeat("☆", int(5-rating))
-						ratingColor = s.Hex("#d7be82")
+						ratingColor = starGoldColor(c)
 					}
 					ui.Column().Style(s.Gap(8)).Children(func() {
 						ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
@@ -1549,6 +1574,7 @@ func (a *app) folderBrowserSheet() {
 }
 
 func (a *app) cullFilterCapsule(compact *ui.Memo[bool]) {
+	c := ui.Current()
 	ui.Show(func() bool {
 		_ = a.photosRevSig.Get()
 		return len(a.photos) > 0
@@ -1664,18 +1690,6 @@ func (a *app) cullFilterCapsule(compact *ui.Memo[bool]) {
 				})
 				ui.Dynamic(func() {
 					hdr := menuHdr.Get()
-					textColor := s.Palette.TextMuted
-					switch hdr.tone {
-					case 1:
-						textColor = s.Hex("#b88e2e")
-						if a.themeModeSig.Peek() != 1 {
-							textColor = s.Hex("#d7be82")
-						}
-					case 2:
-						textColor = s.Hex("#d97a7a")
-					case 3:
-						textColor = s.Palette.Accent
-					}
 					ui.MenuButton(hdr.label, func(m *ui.Menu) {
 						minR := a.minRatingSig.Peek()
 						onlyRej := a.onlyRejectedSig.Peek()
@@ -1714,7 +1728,18 @@ func (a *app) cullFilterCapsule(compact *ui.Memo[bool]) {
 						s.Background(s.Transparent),
 						s.BorderWidth(0),
 						s.FontSize(11),
-						s.TextColor(textColor),
+						s.TextColor(func() s.Color {
+							switch hdr.tone {
+							case 1:
+								return starGoldColor(c)
+							case 2:
+								return rejectRedColor(c)
+							case 3:
+								return s.Palette.Accent
+							default:
+								return s.Palette.TextMuted
+							}
+						}),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
 						s.Pressed(s.Background(s.Palette.SurfacePressed)),
 					)

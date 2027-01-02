@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.1.26
+
+- **修复独立代码审查（`v0.1.24–v0.1.25`）发现的全部 4 项 P1 与 6 项 P2 问题**：
+  - **P1（真正激活免 `lstat` 目录扫描）**：修正 `scanFolderContext` 将普通文件类型值 `fs.FileMode(0)` 误判为「无 `d_type`」的缺陷，非 Windows 平台扫描目录时跳过逐文件 `lstat` 并正确标记 `StatPending = true`；同步加固按大小/修改时间排序，将尚未补齐 `stat` 的照片正反序统一置尾，消除外置读卡器大目录分批补齐时的顶部跳动。
+  - **P1（macOS ImageIO 进程内解码零原生内存泄漏）**：在 `raw_darwin.go` 的 `imageIORawPreview` 入口加装 `runtime.LockOSThread()` 与 `objc_autoreleasePoolPush/Pop`（`@autoreleasepool`），杜绝常驻 Go worker OS 线程上 CoreImage / RawCamera autoreleased 对象持续累积；同时改用 `purego.Dlsym` + `purego.RegisterFunc` 容错注册符号，缺符号时优雅回退 `/usr/bin/sips` 而不崩溃。
+  - **P1（macOS `Shift + 1..5` / `Shift + =` 全场景焦点兜底与零抢焦）**：为根容器启用 `TabStop(false)` + `AutoFocus(NoRing)` 并在 `AfterFrame` 中仅于焦点归零且无覆盖层时静默回焦至根容器，点击空白区或离开网格后快捷键不再失效；移除 `photoCanvas` 挂载时的无条件抢焦点调用；`handleShiftedPhysicalKey` 新增 `FocusInOverlay()` 与窄屏信息抽屉守卫。
+  - **P1（修复 `APP1` 跨 64 KiB 边界 JPEG 缩略图退化）**：新增专用 `jpegThumbPrefixNeedsMore` 探针替代元数据探针，确保 `APP1` 跨越 64 KiB 边界的 JPEG 正确扩展至 256 KiB 提取内嵌缩略图，不再退化为整张原图读取。
+  - **P2 加固**：`thumbDiskCache` 引入单调 `clearGen` 代际校验与异步 `ClearAsync()`（不再阻塞 UI 线程，杜绝清库回写竞态），并在会话首次写入即触发 256 MiB 容量巡检；GPU 缩放直通的超大边长位图纳入 `effectiveCachedEdge` 缓存复用，消除 `350ms` 全图预热与轻度放大二次解码；顶栏星级胶囊、网格与信息栏星级/排除色改为响应式追踪 `c.Theme().Dark` 并提升浅色与「跟随系统（浅色）」对比度；同目录重载取消 `hasAnyCullMarks()` 限制以防清空全部标记时复活旧快照；`advanceAfterCull` 同步重置 `navDir = 1` 恢复向前预加载。
+
 ## 0.1.25
 
 - **修复独立代码审查（`v0.1.22–v0.1.23`）发现的全部 6 项 P1 与 5 项 P2 问题**：

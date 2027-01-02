@@ -119,7 +119,11 @@ func (a *app) clearImageCache() {
 	a.drainPreviewQueues()
 	globalRawIndex.clear()
 	if c := currentThumbDiskCache(); c != nil {
-		c.Clear()
+		if a.win == nil {
+			c.Clear()
+		} else {
+			c.ClearAsync()
+		}
 	}
 	a.zoomEdgeSig.Set(zoomEdgeState{})
 	a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)

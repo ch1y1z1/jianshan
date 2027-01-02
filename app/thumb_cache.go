@@ -20,6 +20,7 @@ const (
 type thumbWriteJob struct {
 	key  string
 	data []byte
+	gen  uint64
 }
 
 // thumbDiskCache stores already-oriented, grid-sized (~15-25 KiB) JPEG
@@ -32,6 +33,7 @@ type thumbDiskCache struct {
 	mu         sync.Mutex
 	writes     chan thumbWriteJob
 	writeCount atomic.Int64
+	clearGen   atomic.Uint64
 }
 
 var (
@@ -111,31 +113,35 @@ func (c *thumbDiskCache) PutAsync(key string, data []byte) {
 	if c == nil || c.dir == "" || key == "" || len(data) < 16 || len(data) > 512<<10 {
 		return
 	}
+	gen := c.clearGen.Load()
 	select {
-	case c.writes <- thumbWriteJob{key: key, data: data}:
+	case c.writes <- thumbWriteJob{key: key, data: data, gen: gen}:
 	default:
 	}
 }
 
 func (c *thumbDiskCache) writeLoop() {
 	for job := range c.writes {
-		c.writeOne(job.key, job.data)
+		c.writeOne(job)
 	}
 }
 
-func (c *thumbDiskCache) writeOne(key string, data []byte) {
+func (c *thumbDiskCache) writeOne(job thumbWriteJob) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if job.gen != c.clearGen.Load() {
+		return
+	}
 	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return
 	}
-	target := c.pathFor(key)
+	target := c.pathFor(job.key)
 	tmp, err := os.CreateTemp(c.dir, ".th-*.tmp")
 	if err != nil {
 		return
 	}
 	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(job.data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 		return
@@ -148,7 +154,9 @@ func (c *thumbDiskCache) writeOne(key string, data []byte) {
 		_ = os.Remove(tmpPath)
 		return
 	}
-	if c.writeCount.Add(1)%thumbDiskCachePruneEvery == 0 {
+	// Prune on the first write of a session as well as every 128 writes so
+	// repeated short sessions never let disk cache exceed maxBytes.
+	if (c.writeCount.Add(1)-1)%thumbDiskCachePruneEvery == 0 {
 		c.pruneLocked()
 	}
 }
@@ -208,16 +216,40 @@ func (c *thumbDiskCache) Clear() {
 	if c == nil || c.dir == "" {
 		return
 	}
+	c.clearGen.Add(1)
+	c.drainQueuedWrites()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.removeFilesLocked()
+}
+
+// ClearAsync bumps clearGen immediately so in-flight writes from before the
+// clear are dropped, and removes cached files off the UI thread so clearing a
+// full 256 MiB cache never stalls the interface.
+func (c *thumbDiskCache) ClearAsync() {
+	if c == nil || c.dir == "" {
+		return
+	}
+	c.clearGen.Add(1)
+	c.drainQueuedWrites()
+	go func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.removeFilesLocked()
+	}()
+}
+
+func (c *thumbDiskCache) drainQueuedWrites() {
 	for {
 		select {
 		case <-c.writes:
 		default:
-			goto clean
+			return
 		}
 	}
-clean:
-	c.mu.Lock()
-	defer c.mu.Unlock()
+}
+
+func (c *thumbDiskCache) removeFilesLocked() {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return

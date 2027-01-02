@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -128,15 +129,19 @@ func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 		if !ok {
 			continue
 		}
-		typ := entry.Type()
-		if typ != 0 && !typ.IsRegular() {
+		// Go's os.ReadDir already resolves DT_UNKNOWN on Unix and encodes
+		// regular files as fs.FileMode(0) (IsRegular() == true). Skip symlinks,
+		// sockets, FIFOs, and non-regular entries without calling entry.Info().
+		if !entry.Type().IsRegular() {
 			continue
 		}
 		var size int64
 		var mod time.Time
 		statPending := true
-		if typ == 0 {
-			// Rare filesystems without d_type require lstat to verify regular files.
+		// On Windows, FindNextFile already cached FileInfo inside the DirEntry
+		// with zero extra syscalls; on Unix/macOS/Android, defer lstat until
+		// info panel, decode, or size/modified sorting needs it.
+		if runtime.GOOS == "windows" {
 			info, err := entry.Info()
 			if err != nil || !info.Mode().IsRegular() {
 				continue

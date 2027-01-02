@@ -136,7 +136,7 @@ func readJPEGThumbnailWithMeta(ctx context.Context, path string) (jpegThumbnail,
 	if n < jpegHeaderReadLimit {
 		return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
 	}
-	if _, needsMore := jpegPrefixNeedsSeek(buf[:n]); !needsMore {
+	if !jpegThumbPrefixNeedsMore(buf[:n]) {
 		return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
 	}
 	n2, err2 := io.ReadFull(f, buf[n:])
@@ -181,16 +181,14 @@ func readJPEGThumbnailOrFull(ctx context.Context, path string, maxBytes int64) (
 	if t, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
 		return t, nil, true, stSize, stMod, hasStat, nil
 	}
-	if n == jpegHeaderReadLimit {
-		if _, needsMore := jpegPrefixNeedsSeek(buf[:n]); needsMore {
-			n2, err2 := io.ReadFull(f, buf[n:])
-			if err2 != nil && !errors.Is(err2, io.EOF) && !errors.Is(err2, io.ErrUnexpectedEOF) {
-				return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, err2
-			}
-			n += n2
-			if t, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
-				return t, nil, true, stSize, stMod, hasStat, nil
-			}
+	if n == jpegHeaderReadLimit && jpegThumbPrefixNeedsMore(buf[:n]) {
+		n2, err2 := io.ReadFull(f, buf[n:])
+		if err2 != nil && !errors.Is(err2, io.EOF) && !errors.Is(err2, io.ErrUnexpectedEOF) {
+			return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, err2
+		}
+		n += n2
+		if t, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
+			return t, nil, true, stSize, stMod, hasStat, nil
 		}
 	}
 	// No EXIF thumbnail: reuse the already-read bytes and finish reading on the same fd.
