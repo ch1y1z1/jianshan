@@ -17,11 +17,11 @@ import (
 const (
 	maxRawPreviewBytes  = 64 << 20
 	maxRawFallbackScan  = 128 << 20
-	maxRawSeekReads     = 96
+	maxRawSeekReads     = 160
 	rawIndexCacheLimit  = 4096
 	rawFilePageSize     = 4096
 	rawFilePageSlots    = 4
-	rawMaxProbeBytes    = 16 << 10
+	rawMaxProbeSegments = 96
 	rawExifThumbMaxRead = 64 << 10
 )
 
@@ -299,11 +299,13 @@ type rawIndexKey struct {
 }
 
 type rawFileIndex struct {
-	meta           metadata
-	hasMeta        bool
-	previews       []rawPreviewCandidate
-	maxPreviewEdge int
-	noFastPath     bool
+	meta            metadata
+	hasMeta         bool
+	previews        []rawPreviewCandidate
+	maxPreviewEdge  int
+	noFastPath      bool
+	isRAF           bool
+	scannedFallback bool
 }
 
 type rawIndexCall struct {
@@ -664,6 +666,13 @@ func fastRawPreviewWithInfo(ctx context.Context, path, ext string, edge int) ([]
 		}
 		return nil, metadata{}, false, 0, false
 	}
+	// If single-view requests a high-resolution preview on a multi-megabyte RAW
+	// whose directory only yielded a tiny EXIF thumbnail (<= 256px), fall back
+	// once to embeddedJPEG so an unrecognized MakerNote preview can be found
+	// and cached instead of degrading single-view to a blurry 160x120 mosaic.
+	if edge > thumbnailEdge && !idx.isRAF && !idx.scannedFallback && fileSize > 1<<20 && idx.maxPreviewEdge > 0 && idx.maxPreviewEdge <= 256 {
+		return nil, idx.meta, idx.hasMeta, 0, false
+	}
 
 	ordered := orderRawPreviews(idx.previews, edge)
 	for _, c := range ordered {
@@ -699,9 +708,11 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 
 	rawMeta := metadataFromBytes(header, ext)
 	var cands []rawPreviewCandidate
+	isRAF := false
 
 	switch {
 	case bytes.HasPrefix(header, []byte("FUJIFILMCCD-RAW ")) && len(header) >= 92:
+		isRAF = true
 		off := int64(binary.BigEndian.Uint32(header[84:88]))
 		length := int64(binary.BigEndian.Uint32(header[88:92]))
 		if off >= 92 && length >= 16 && length <= maxRawPreviewBytes && off <= fileSize-length {
@@ -719,7 +730,7 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 	}
 
 	if len(cands) == 0 {
-		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true}, true
+		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true, isRAF: isRAF}, true
 	}
 
 	// Probe exact SOF dimensions (rejecting 12/14-bit lossless Bayer SOF3 strips).
@@ -739,7 +750,7 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 	}
 
 	if len(valid) == 0 {
-		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true}, true
+		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true, isRAF: isRAF}, true
 	}
 
 	// Single-big-preview formats (Fuji RAF, Panasonic RW2, single-preview DNG):
@@ -812,6 +823,7 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 		hasMeta:        true,
 		previews:       valid,
 		maxPreviewEdge: maxEdge,
+		isRAF:          isRAF,
 	}, true
 }
 
@@ -819,32 +831,104 @@ func hasUsefulMetadata(m metadata) bool {
 	return m.Orientation != 0 || m.Width > 0 || m.Height > 0 || m.Camera != "" || m.ISO != "" || !m.Captured.IsZero()
 }
 
+// probeRawCandidate walks JPEG segment headers directly across the open file
+// without loading multi-kilobyte APP1/ICC/XMP payloads into memory. It finds
+// SOF0/1/2 dimensions past arbitrarily large headers and explicitly rejects
+// 12/14-bit lossless Bayer streams (SOF3) so 24 MB sensor strips are never read.
 func probeRawCandidate(rr *rawFileReader, c rawPreviewCandidate) (rawPreviewCandidate, bool) {
-	probeN := int(min(c.length, int64(rawFilePageSize)))
-	sample, ok := rr.readSlice(c.off, probeN)
-	if !ok || len(sample) < 4 || sample[0] != 0xff || sample[1] != 0xd8 {
+	w, h, rejected, ok := probeJPEGDimensionsFromReader(rr, c.off, c.length)
+	if rejected {
 		return rawPreviewCandidate{}, false
 	}
-	if w, h, dok := jpegDimensions(sample); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
+	if ok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
 		c.w, c.h = w, h
 		return c, true
 	}
-	// If APP1/ICC/XMP exceeded 4 KiB, probe up to 16 KiB before giving up.
-	if c.length > int64(rawFilePageSize) {
-		probe2 := int(min(c.length, int64(rawMaxProbeBytes)))
-		if sample2, ok2 := rr.readSlice(c.off, probe2); ok2 {
-			if w, h, dok := jpegDimensions(sample2); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
-				c.w, c.h = w, h
-				return c, true
-			}
-		}
-	}
-	// Keep only if container already supplied valid non-zero dimensions (SOF sits
-	// past 16 KiB); fastRawPreviewWithInfo re-validates jpegDimensions after read.
-	if c.w >= 16 && c.h >= 16 && int64(c.w)*int64(c.h) <= 120_000_000 {
-		return c, true
-	}
 	return rawPreviewCandidate{}, false
+}
+
+func probeJPEGDimensionsFromReader(rr *rawFileReader, off, length int64) (w, h int, rejected bool, ok bool) {
+	if off < 0 || length < 16 || off > rr.fileSize-length {
+		return 0, 0, true, false
+	}
+	end := off + length
+	soi, sok := rr.readSlice(off, 2)
+	if !sok || soi[0] != 0xff || soi[1] != 0xd8 {
+		return 0, 0, true, false
+	}
+	pos := off + 2
+	for range rawMaxProbeSegments {
+		if pos+2 > end {
+			return 0, 0, true, false
+		}
+		// Read a small chunk to skip marker padding bytes without per-byte calls.
+		peekN := int(min(int64(32), end-pos))
+		chunk, cok := rr.readSlice(pos, peekN)
+		if !cok {
+			return 0, 0, false, false
+		}
+		i := 0
+		for i < len(chunk) && chunk[i] != 0xff {
+			i++
+		}
+		if i == len(chunk) {
+			return 0, 0, true, false
+		}
+		for i < len(chunk) && chunk[i] == 0xff {
+			i++
+		}
+		if i >= len(chunk) {
+			// Keep the final 0xff so the next iteration reads 0xff + marker.
+			if i > 1 {
+				pos += int64(i - 1)
+				continue
+			}
+			return 0, 0, true, false
+		}
+		marker := chunk[i]
+		pos += int64(i + 1)
+		if marker == 0xda || marker == 0xd9 {
+			return 0, 0, true, false
+		}
+		if marker >= 0xd0 && marker <= 0xd7 || marker == 0x01 || marker == 0x00 {
+			continue
+		}
+		if pos+2 > end {
+			return 0, 0, true, false
+		}
+		lenBytes, lok := rr.readSlice(pos, 2)
+		if !lok {
+			return 0, 0, false, false
+		}
+		segLen := int(binary.BigEndian.Uint16(lenBytes))
+		if segLen < 2 || int64(segLen) > end-pos {
+			return 0, 0, true, false
+		}
+		switch marker {
+		case 0xc0, 0xc1, 0xc2:
+			if segLen < 8 {
+				return 0, 0, true, false
+			}
+			sof, fok := rr.readSlice(pos+2, 5)
+			if !fok {
+				return 0, 0, false, false
+			}
+			if sof[0] != 8 {
+				return 0, 0, true, false
+			}
+			h = int(binary.BigEndian.Uint16(sof[1:3]))
+			w = int(binary.BigEndian.Uint16(sof[3:5]))
+			if w <= 0 || h <= 0 {
+				return 0, 0, true, false
+			}
+			return w, h, false, true
+		case 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf:
+			// Lossless (e.g. 12/14-bit Bayer SOF3), differential, or arithmetic SOF.
+			return 0, 0, true, false
+		}
+		pos += int64(segLen)
+	}
+	return 0, 0, false, false
 }
 
 // findEmbeddedExifThumb locates an EXIF IFD1 JPEG thumbnail inside a larger
@@ -1566,7 +1650,7 @@ func collectCR3PreviewsFromReader(rr *rawFileReader, m metadata) ([]rawPreviewCa
 		if !ok {
 			return rawPreviewCandidate{}, false
 		}
-		idx := bytes.Index(head, []byte{0xff, 0xd8})
+		idx := bytes.Index(head, []byte{0xff, 0xd8, 0xff})
 		if idx < 0 {
 			return rawPreviewCandidate{}, false
 		}
@@ -1766,6 +1850,14 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 		}
 	}
 	if len(best) == 0 {
+		if isRegular {
+			key := rawIndexKey{path: path, size: fileSize, modNano: modNano}
+			if old, ok := globalRawIndex.get(key); ok && old != nil && !old.scannedFallback {
+				cp := *old
+				cp.scannedFallback = true
+				globalRawIndex.put(key, &cp)
+			}
+		}
 		return nil, errors.New("未找到可用的内嵌预览")
 	}
 	if isRegular && len(discovered) > 0 {
@@ -1782,10 +1874,11 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 			prevMeta, hasMeta = old.meta, old.hasMeta
 		}
 		globalRawIndex.put(key, &rawFileIndex{
-			meta:           prevMeta,
-			hasMeta:        hasMeta,
-			previews:       discovered,
-			maxPreviewEdge: maxEdge,
+			meta:            prevMeta,
+			hasMeta:         hasMeta,
+			previews:        discovered,
+			maxPreviewEdge:  maxEdge,
+			scannedFallback: true,
 		})
 	}
 	return bytes.Clone(best), nil

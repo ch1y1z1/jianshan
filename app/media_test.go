@@ -1477,3 +1477,167 @@ func makeRealisticFujiRAFWithExifThumb(tb testing.TB) []byte {
 	raf = append(raf, make([]byte, 512<<10)...)
 	return raf
 }
+
+func TestRawProbeLargeAPP1RejectsSOF3AndSingleViewTinyThumbFallback(t *testing.T) {
+	dir := t.TempDir()
+	globalRawIndex.clear()
+
+	// 1. Embedded JPEG with a 24 KiB APP1 segment before SOF0 (would fail any
+	//    fixed 4 KiB or 16 KiB probe when container w/h are absent, as in RAF/RW2/CR3).
+	baseJPG := jpegFixture(t, 1600, 1066)
+	bigAPP1Payload := make([]byte, 24<<10)
+	bigAPP1 := make([]byte, 4+len(bigAPP1Payload))
+	bigAPP1[0], bigAPP1[1] = 0xff, 0xe1
+	binary.BigEndian.PutUint16(bigAPP1[2:4], uint16(len(bigAPP1Payload)+2))
+	copy(bigAPP1[4:], bigAPP1Payload)
+	bigHeaderJPG := append(append([]byte{0xff, 0xd8}, bigAPP1...), baseJPG[2:]...)
+
+	raf := make([]byte, 128)
+	copy(raf, "FUJIFILMCCD-RAW ")
+	binary.BigEndian.PutUint32(raf[84:88], 128)
+	binary.BigEndian.PutUint32(raf[88:92], uint32(len(bigHeaderJPG)))
+	raf = append(raf, bigHeaderJPG...)
+	rafPath := filepath.Join(dir, "big_app1.raf")
+	if err := os.WriteFile(rafPath, raf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotRAF, _, _, ok := fastRawPreview(context.Background(), rafPath, ".raf", 2048)
+	if !ok {
+		t.Fatal("fastRawPreview failed on RAF with 24 KiB APP1 before SOF0")
+	}
+	if w, h, dok := jpegDimensions(gotRAF); !dok || w != 1600 || h != 1066 {
+		t.Fatalf("RAF 24 KiB APP1 dims = %dx%d (ok=%v), want 1600x1066", w, h, dok)
+	}
+
+	// 2. Canon CR2 / DNG style IFD carrying BOTH a valid 1200x800 JPEG preview
+	//    AND a 6000x4000 14-bit lossless Bayer SOF3 strip (Compression=6, 0x0100/0x0101 set).
+	//    The SOF3 strip must be explicitly rejected during probing and never chosen.
+	validJPG := jpegFixture(t, 1200, 800)
+	sof3Strip := []byte{
+		0xff, 0xd8,
+		0xff, 0xc3, 0x00, 0x0b, 0x0e, // SOF3, 14-bit precision
+		0x0f, 0xa0, 0x17, 0x70, 0x01, 0x01, 0x11, 0x00,
+		0xff, 0xd9,
+	}
+	sof3Strip = append(sof3Strip, make([]byte, 256<<10)...)
+	var cr2 bytes.Buffer
+	writeU16 := func(v uint16) { _ = binary.Write(&cr2, binary.LittleEndian, v) }
+	writeU32 := func(v uint32) { _ = binary.Write(&cr2, binary.LittleEndian, v) }
+	cr2.WriteString("II")
+	writeU16(42)
+	writeU32(8)
+	// IFD0: valid preview (0x0201/0x0202) + next -> IFD1 (SOF3 Bayer strip)
+	writeU16(2)
+	writeU16(0x0201)
+	writeU16(4)
+	writeU32(1)
+	validOffPatch := cr2.Len()
+	writeU32(0)
+	writeU16(0x0202)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(validJPG)))
+	ifd1NextPatch := cr2.Len()
+	writeU32(0)
+	// IFD1: 6000x4000 Compression=6 StripOffsets -> SOF3 strip
+	ifd1Off := uint32(cr2.Len())
+	writeU16(5)
+	writeU16(0x0100)
+	writeU16(4)
+	writeU32(1)
+	writeU32(6000)
+	writeU16(0x0101)
+	writeU16(4)
+	writeU32(1)
+	writeU32(4000)
+	writeU16(0x0103)
+	writeU16(3)
+	writeU32(1)
+	writeU32(6)
+	writeU16(0x0111)
+	writeU16(4)
+	writeU32(1)
+	sof3OffPatch := cr2.Len()
+	writeU32(0)
+	writeU16(0x0117)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(sof3Strip)))
+	writeU32(0)
+	validOff := uint32(cr2.Len())
+	cr2.Write(validJPG)
+	sof3Off := uint32(cr2.Len())
+	cr2.Write(sof3Strip)
+	cr2Bytes := cr2.Bytes()
+	binary.LittleEndian.PutUint32(cr2Bytes[validOffPatch:validOffPatch+4], validOff)
+	binary.LittleEndian.PutUint32(cr2Bytes[ifd1NextPatch:ifd1NextPatch+4], ifd1Off)
+	binary.LittleEndian.PutUint32(cr2Bytes[sof3OffPatch:sof3OffPatch+4], sof3Off)
+	cr2Path := filepath.Join(dir, "sof3_bayer.cr2")
+	if err := os.WriteFile(cr2Path, cr2Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotCR2, _, _, ok := fastRawPreview(context.Background(), cr2Path, ".cr2", 4096)
+	if !ok {
+		t.Fatal("fastRawPreview failed on CR2 with SOF3 Bayer strip")
+	}
+	if w, h, dok := jpegDimensions(gotCR2); !dok || w != 1200 || h != 800 {
+		t.Fatalf("CR2 preview = %dx%d (ok=%v), want 1200x800 (SOF3 must be rejected)", w, h, dok)
+	}
+
+	// 3. Multi-MB RAW whose TIFF directory only lists a 160x120 thumbnail while
+	//    a 1200x800 preview sits in an unindexed region: single-view (>420px)
+	//    must fall back once to embeddedJPEG, return 1200x800, and cache it.
+	tinyThumb := jpegFixture(t, 160, 120)
+	hiddenFull := jpegFixture(t, 1200, 800)
+	var unindexed bytes.Buffer
+	wU16 := func(v uint16) { _ = binary.Write(&unindexed, binary.LittleEndian, v) }
+	wU32 := func(v uint32) { _ = binary.Write(&unindexed, binary.LittleEndian, v) }
+	unindexed.WriteString("II")
+	wU16(42)
+	wU32(8)
+	wU16(2)
+	wU16(0x0201)
+	wU16(4)
+	wU32(1)
+	tinyOffPatch := unindexed.Len()
+	wU32(0)
+	wU16(0x0202)
+	wU16(4)
+	wU32(1)
+	wU32(uint32(len(tinyThumb)))
+	wU32(0)
+	tinyOff := uint32(unindexed.Len())
+	unindexed.Write(tinyThumb)
+	unindexed.Write(make([]byte, 1200<<10))
+	unindexed.Write(hiddenFull)
+	unindexedBytes := unindexed.Bytes()
+	binary.LittleEndian.PutUint32(unindexedBytes[tinyOffPatch:tinyOffPatch+4], tinyOff)
+	hiddenPath := filepath.Join(dir, "tiny_thumb_only.dng")
+	if err := os.WriteFile(hiddenPath, unindexedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pHidden := photo{Path: hiddenPath, Name: "tiny_thumb_only.dng", Ext: ".dng"}
+	img, _, _, err := decodePhotoWithMeta(context.Background(), pHidden, 2048)
+	if err != nil || img.Bounds().Dx() != 1200 || img.Bounds().Dy() != 800 {
+		t.Fatalf("single-view tiny-thumb fallback = %v err=%v, want 1200x800", img, err)
+	}
+	// Second lookup must now hit globalRawIndex directly with 1200x800.
+	if cachedFull, _, _, ok := fastRawPreview(context.Background(), hiddenPath, ".dng", 2048); !ok {
+		t.Fatal("cached fallback preview did not hit fastRawPreview on second access")
+	} else if w, h, dok := jpegDimensions(cachedFull); !dok || w != 1200 || h != 800 {
+		t.Fatalf("cached fallback dims = %dx%d, want 1200x800", w, h)
+	}
+
+	// 4. Oversized JPEG (> 120 MP) must be rejected before full RGBA allocation.
+	hugeSOF := []byte{
+		0xff, 0xd8,
+		0xff, 0xc0, 0x00, 0x0b, 0x08,
+		0x36, 0xb0, // height = 14000
+		0x36, 0xb0, // width = 14000 (196 MP > 120 MP)
+		0x01, 0x01, 0x11, 0x00,
+		0xff, 0xd9,
+	}
+	if _, err := decodeJPEGAtSize(hugeSOF, 8192, false); err == nil {
+		t.Fatal("decodeJPEGAtSize did not reject 196 MP JPEG")
+	}
+}

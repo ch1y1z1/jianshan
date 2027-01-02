@@ -44,6 +44,10 @@ func (a *app) view() {
 		}
 	})
 
+	ui.AfterFrame(func() {
+		a.flushPendingWakes()
+	})
+
 	narrow := ui.NewMemo(func() bool {
 		w := c.Size().Get().Width
 		return w > 0 && w < 760
@@ -103,7 +107,7 @@ func (a *app) view() {
 				case a.modeSig.Peek() == viewSingle:
 					a.toggleGrid()
 				default:
-					a.modeSig.Set(viewSingle)
+					a.toggleGrid()
 				}
 			})
 		})
@@ -876,7 +880,11 @@ func (a *app) gridView() {
 					).Children(func() {
 						ui.Dynamic(func() {
 							if !scrollReady.Get() {
-								ui.Text("…").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								if bm := a.cachedImage(p, false); bm != nil {
+									ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
+								} else {
+									ui.Text("…").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								}
 								return
 							}
 							_ = a.imageRevSig.Get()
@@ -919,8 +927,10 @@ func (a *app) gridView() {
 				Select(a.selectedPathSig).
 				ItemLabel(func(p photo) string { return p.Name }).
 				OnActivate(func(p photo) {
+					a.cancelPendingThumbnails()
 					a.selectedPathSig.Set(p.Path)
 					a.viewer.reset()
+					a.zoomEdgeSig.Set(zoomEdgeState{})
 					a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
 					a.modeSig.Set(viewSingle)
 				}).
@@ -933,20 +943,62 @@ func (a *app) gridView() {
 	ui.Watch(a.gridSizeSig.Get, func(sz, _ float32) {
 		grid.CellSize(sz, sz-10)
 	})
+
+	// When sort order or filters change while staying in grid view, scroll the
+	// selected photo back into view so it does not jump off-screen.
+	type gridOrderKey struct {
+		sort   sortMode
+		desc   bool
+		filter filterState
+	}
+	ui.Watch(func() gridOrderKey {
+		return gridOrderKey{
+			sort:   a.sortSig.Get(),
+			desc:   a.sortDescSig.Get(),
+			filter: a.trackFilter(),
+		}
+	}, func(_, _ gridOrderKey) {
+		if !grid.Valid() {
+			return
+		}
+		b := grid.Bounds()
+		if b.W <= 0 || b.H <= 0 {
+			return
+		}
+		items := a.visiblePhotos()
+		idx := a.currentVisibleIndex(items)
+		if idx < 0 && len(items) > 0 {
+			idx = 0
+		}
+		if idx >= 0 {
+			grid.ScrollTo(idx, s.Center)
+		}
+	})
+
 	if initialIdx > 0 {
-		scrolled := false
+		// Two-stage AfterFrame:
+		//  - stage 0 (after frame 1): g.cols is known; call ScrollTo without
+		//    enabling scrollReady so MyGo's synchronous reactive flush does
+		//    not enqueue row-0 thumbnails before row-0 cells are dropped.
+		//  - stage 1 (after frame 2): GridView has jumped to initialIdx and
+		//    dropped row-0 cells; flip scrollReady so only target cells decode.
+		stage := 0
 		ui.AfterFrame(func() {
-			if scrolled || !grid.Valid() {
+			if stage >= 2 || !grid.Valid() {
 				return
 			}
-			b := grid.Bounds()
-			if b.W <= 0 || b.H <= 0 {
+			if stage == 0 {
+				b := grid.Bounds()
+				if b.W <= 0 || b.H <= 0 {
+					return
+				}
+				stage = 1
+				if idx := a.currentVisibleIndex(a.visiblePhotos()); idx >= 0 {
+					grid.ScrollTo(idx, s.Center)
+				}
 				return
 			}
-			scrolled = true
-			if idx := a.currentVisibleIndex(a.visiblePhotos()); idx >= 0 {
-				grid.ScrollTo(idx, s.Center)
-			}
+			stage = 2
 			scrollReady.Set(true)
 		})
 	}

@@ -11,6 +11,11 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+type zoomEdgeState struct {
+	path string
+	edge int
+}
+
 type app struct {
 	win             *mygo.Window
 	checkForUpdates func()
@@ -52,7 +57,7 @@ type app struct {
 	imageRevSig          *ui.Signal[uint64]
 	metaRevSig           *ui.Signal[uint64]
 	viewportRevSig       *ui.Signal[uint64]
-	zoomEdgeSig          *ui.Signal[int]
+	zoomEdgeSig          *ui.Signal[zoomEdgeState]
 	pickedRevSig         *ui.Signal[uint64]
 	folderBrowserOpenSig *ui.Signal[bool]
 	storageGrantedSig    *ui.Signal[bool]
@@ -84,21 +89,24 @@ type app struct {
 	lastSort        sortMode
 	lastDescending  bool
 
-	dialogOpen    bool
-	generation    uint64
-	ctx           context.Context
-	cancel        context.CancelFunc
-	jobs          chan previewJob
-	urgentJobs    chan previewJob
-	preloadJobs   chan previewJob
-	images        map[imageKey]*imageEntry
-	imagesByPath  map[string]map[imageKey]*imageEntry
-	imagePathSigs map[string]*ui.Signal[uint64]
-	lruHead       [2]*imageEntry
-	lruTail       [2]*imageEntry
-	cacheBytes    [2]int64
-	indexedImages int
-	cacheClock    uint64
+	dialogOpen       bool
+	generation       uint64
+	ctx              context.Context
+	cancel           context.CancelFunc
+	jobs             chan previewJob
+	urgentJobs       chan previewJob
+	preloadJobs      chan previewJob
+	images           map[imageKey]*imageEntry
+	imagesByPath     map[string]map[imageKey]*imageEntry
+	imagePathSigs    map[string]*ui.Signal[uint64]
+	droppedPaths     map[string]struct{}
+	pendingWakePaths map[string]struct{}
+	onImageRequest   func(path string, large bool)
+	lruHead          [2]*imageEntry
+	lruTail          [2]*imageEntry
+	cacheBytes       [2]int64
+	indexedImages    int
+	cacheClock       uint64
 }
 
 func newApp() *app {
@@ -134,7 +142,7 @@ func newApp() *app {
 		imageRevSig:          ui.NewSignal(uint64(0)),
 		metaRevSig:           ui.NewSignal(uint64(0)),
 		viewportRevSig:       ui.NewSignal(uint64(0)),
-		zoomEdgeSig:          ui.NewSignal(0),
+		zoomEdgeSig:          ui.NewSignal(zoomEdgeState{}),
 		pickedRevSig:         ui.NewSignal(uint64(0)),
 		folderBrowserOpenSig: ui.NewSignal(false),
 		storageGrantedSig:    ui.NewSignal(!isAndroid),
@@ -155,6 +163,8 @@ func newApp() *app {
 		images:               make(map[imageKey]*imageEntry),
 		imagesByPath:         make(map[string]map[imageKey]*imageEntry),
 		imagePathSigs:        make(map[string]*ui.Signal[uint64]),
+		droppedPaths:         make(map[string]struct{}),
+		pendingWakePaths:     make(map[string]struct{}),
 	}
 	return a
 }
@@ -431,14 +441,16 @@ func (a *app) toggleGrid() {
 	if a.modeSig.Peek() == viewGrid {
 		a.cancelPendingThumbnails()
 		a.viewer.reset()
+		a.zoomEdgeSig.Set(zoomEdgeState{})
 		a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
 		a.modeSig.Set(viewSingle)
 		return
 	}
 	a.viewer.reset()
+	a.zoomEdgeSig.Set(zoomEdgeState{})
 	a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
-	a.modeSig.Set(viewGrid)
 	a.reconcileSelection()
+	a.modeSig.Set(viewGrid)
 }
 
 func (a *app) resetFilters() {

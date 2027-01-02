@@ -187,11 +187,11 @@ func readPhotoMetadata(path, ext string) (metadata, error) {
 		pool = &headerBufPool256K
 	}
 	bufPtr := pool.Get().(*[]byte)
+	defer pool.Put(bufPtr)
 	buf := (*bufPtr)[:limit]
 	n, readErr := io.ReadFull(f, buf)
 	f.Close()
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		pool.Put(bufPtr)
 		return metadata{}, readErr
 	}
 	prefix := buf[:n]
@@ -199,7 +199,6 @@ func readPhotoMetadata(path, ext string) (metadata, error) {
 	if m.Orientation == 0 {
 		m = readSeekedMetadata(path, ext, prefix, m)
 	}
-	pool.Put(bufPtr)
 	return m, nil
 }
 
@@ -262,6 +261,9 @@ func readSeekedMetadata(path, ext string, prefix []byte, m metadata) metadata {
 		}
 	case rawExtensions[ext] || ext == ".tif" || ext == ".tiff":
 		if bytes.HasPrefix(prefix, []byte("FUJIFILMCCD-RAW ")) && len(prefix) >= 92 {
+			if int64(len(prefix)) < rawHeaderReadLimit {
+				return m
+			}
 			off := int64(binary.BigEndian.Uint32(prefix[84:88]))
 			// Seek whenever the embedded JPEG either begins past the prefix or
 			// begins so close to the end that its APP1 header may be truncated.

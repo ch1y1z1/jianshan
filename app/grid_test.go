@@ -132,27 +132,38 @@ func TestSingleToGridScrollsToSelectedPhoto(t *testing.T) {
 	a.modeSig.Set(viewSingle)
 	tt := ui.NewTester(a.view, 1100, 560)
 
-	// Test four positions: top item (index 0), early-middle (would previously
-	// overshoot by cols), deep-middle (would previously exceed row count and
-	// drop back to top), and the very last item.
+	// Test five positions: top (0), non-zero in row 0 (2), early-middle (14),
+	// deep-middle (64), and the very last item (99).
 	for _, target := range []struct {
 		idx         int
 		name        string
 		expectTopIn bool
+		checkNoRow0 bool
 	}{
-		{0, "img_001.jpg", true},
-		{14, "img_015.jpg", false},
-		{64, "img_065.jpg", false},
-		{99, "img_100.jpg", false},
+		{0, "img_001.jpg", true, false},
+		{2, "img_003.jpg", true, false},
+		{14, "img_015.jpg", false, false},
+		{64, "img_065.jpg", false, true},
+		{99, "img_100.jpg", false, true},
 	} {
 		a.modeSig.Set(viewSingle)
 		a.selectVisible(a.visiblePhotos(), target.idx)
 		tt.Frame()
 
+		requested := map[string]bool{}
+		a.onImageRequest = func(path string, large bool) {
+			if !large {
+				requested[path] = true
+			}
+		}
+
 		// Switch from single view to grid view.
 		a.toggleGrid()
-		tt.Frame() // first layout computes real column count and fires AfterFrame
-		tt.Frame() // second layout applies ScrollTo(idx, Center)
+		tt.Frame() // frame 1: computes real column count, AfterFrame stage 0 calls ScrollTo
+		tt.Frame() // frame 2: jumps to target row & drops row 0, AfterFrame stage 1 flips scrollReady
+		tt.Frame() // frame 3: target viewport cells decode thumbnails
+
+		a.onImageRequest = nil
 
 		bounds := a.gridEl.Bounds()
 		tile, ok := tt.Find(target.name)
@@ -163,15 +174,150 @@ func TestSingleToGridScrollsToSelectedPhoto(t *testing.T) {
 			t.Fatalf("target %s tile %+v outside grid viewport %+v", target.name, tile, bounds)
 		}
 		if !target.expectTopIn {
-			if _, topVisible := tt.Find("img_001.jpg"); topVisible && target.idx >= 50 {
-				t.Fatalf("grid stayed at top when switching to %s (idx %d)", target.name, target.idx)
+			// Overscan may keep nearby off-screen rows mounted above bounds.Y, so
+			// verify img_001.jpg is not actually visible inside the viewport.
+			if topTile, topFound := tt.Find("img_001.jpg"); topFound && topTile.Y+topTile.H > bounds.Y+1 {
+				t.Fatalf("grid stayed at top when switching to %s (idx %d): topTile=%+v bounds=%+v", target.name, target.idx, topTile, bounds)
 			}
 		}
+		if target.checkNoRow0 {
+			if requested[items[0].Path] {
+				t.Fatalf("row-0 tile %s was prematurely requested when jumping to %s", items[0].Name, target.name)
+			}
+			if !requested[items[target.idx].Path] {
+				t.Fatalf("target tile %s was not requested after scrollReady flipped", target.name)
+			}
+		}
+	}
+
+	// Verify staying in grid view and reversing sort order scrolls the selected
+	// item (img_100.jpg, now at index 0) back into view.
+	a.sortDescSig.Set(true)
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Find("img_100.jpg"); !ok {
+		t.Fatal("selected photo not scrolled into view after changing sort order in grid")
+	}
+
+	// Verify arrow navigation and Enter activation after landing in grid.
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if got := a.selectedPath(); got != items[98].Path {
+		t.Fatalf("Right arrow in descending grid selected %q, want %q", got, items[98].Path)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.modeSig.Peek() != viewSingle {
+		t.Fatal("Enter in grid did not open single view")
+	}
+
+	// Verify button click entry ("网格") also scrolls to selected photo.
+	a.sortDescSig.Set(false)
+	a.selectVisible(a.visiblePhotos(), 70)
+	tt.Frame()
+	if err := tt.Click("网格"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Frame()
+	tt.Frame()
+	if _, ok := tt.Find("img_071.jpg"); !ok {
+		t.Fatal("clicking 网格 button did not scroll to img_071.jpg")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", u)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected owned writes: %v", w)
+	}
+}
+
+func TestQueueFullDropAndPruneCancelWakeSignals(t *testing.T) {
+	a := newApp()
+	now := time.Now()
+	items := []photo{
+		testPhoto("a.jpg", ".jpg", now),
+		testPhoto("b.jpg", ".jpg", now),
+		testPhoto("c.jpg", ".jpg", now),
+	}
+	seedPhotos(a, items...)
+
+	// 1. Dropped visible request records path and wakeDroppedPaths notifies it.
+	sigA := a.imagePathSignal(items[0].Path)
+	a.droppedPaths[items[0].Path] = struct{}{}
+	a.wakeDroppedPaths(8)
+	if sigA.Peek() != 1 || len(a.droppedPaths) != 0 {
+		t.Fatalf("wakeDroppedPaths failed: sig=%d remaining=%d", sigA.Peek(), len(a.droppedPaths))
+	}
+
+	// 2. pruneImageCache cancels pending entries for kept in-viewport tiles and
+	//    defers waking them via AfterFrame without OwnedWrites.
+	a.modeSig.Set(viewGrid)
+	tt := ui.NewTester(a.view, 1000, 600)
+	tt.Frame()
+
+	reRequested := map[string]bool{}
+	a.onImageRequest = func(path string, large bool) {
+		if !large {
+			reRequested[path] = true
+		}
+	}
+	// Simulate an in-flight pending thumbnail for a.jpg before sort reverses.
+	a.putImage(imageKey{path: items[0].Path, large: false, edge: thumbnailEdge}, &imageEntry{pending: true})
+	beforeRev := a.imagePathSignal(items[0].Path).Peek()
+
+	a.sortDescSig.Set(true)
+	tt.Frame() // computeVisible -> pruneImageCache queues pendingWakePaths -> AfterFrame flushes
+	tt.Frame() // woken cell re-runs ui.Dynamic and re-requests thumbnail
+
+	if afterRev := a.imagePathSignal(items[0].Path).Peek(); afterRev <= beforeRev {
+		t.Fatalf("pruneImageCache did not wake reused in-viewport cell: before=%d after=%d", beforeRev, afterRev)
+	}
+	if !reRequested[items[0].Path] {
+		t.Fatal("reused in-viewport cell did not re-request thumbnail after prune cancel")
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("unexpected untracked reads: %v", u)
 	}
 	if w := tt.OwnedWrites(); len(w) > 0 {
 		t.Fatalf("unexpected owned writes: %v", w)
+	}
+}
+
+func TestGridReentryResetsZoomEdgeForNextPhoto(t *testing.T) {
+	a := newApp()
+	now := time.Now()
+	p1 := testPhoto("first.jpg", ".jpg", now)
+	p2 := testPhoto("second.jpg", ".jpg", now)
+	p2.Meta = metadata{Width: 6000, Height: 4000}
+	seedPhotos(a, p1, p2)
+
+	// Simulate p1 having zoomed all the way to the platform cap.
+	a.zoomEdgeSig.Set(zoomEdgeState{path: p1.Path, edge: platformMaxPreviewEdge()})
+	a.modeSig.Set(viewGrid)
+	tt := ui.NewTester(a.view, 1000, 600)
+	tt.Frame()
+
+	// Select p2 in grid and switch back to single view via toggleGrid.
+	a.selectedPathSig.Set(p2.Path)
+	a.toggleGrid()
+	if cur := a.zoomEdgeSig.Peek(); cur.edge != 0 {
+		t.Fatalf("toggleGrid did not reset zoomEdgeSig: %+v", cur)
+	}
+
+	// Even if zoomEdgeSig still held another photo's max edge, zooming p2 must
+	// still update zoomEdgeSig because it tracks path as well as edge.
+	a.zoomEdgeSig.Set(zoomEdgeState{path: p1.Path, edge: platformMaxPreviewEdge()})
+	a.viewer = imageViewport{
+		path:     p2.Path,
+		viewport: ui.Rect{W: 1000, H: 600},
+		width:    2048,
+		height:   1365,
+		scale:    2.0,
+	}
+	a.notifyViewport()
+	if got := a.zoomEdgeSig.Peek(); got.path != p2.Path || got.edge <= 0 {
+		t.Fatalf("notifyViewport did not update zoomEdgeSig for new photo: %+v", got)
 	}
 }

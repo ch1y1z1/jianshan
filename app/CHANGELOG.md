@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.1.21
+
+- **修复独立代码审查发现的 2 项 P0 缺陷**：
+  - 修复队列满丢弃或排序/筛选/EXIF 补扫触发 `pruneImageCache` 取消待处理任务后，细粒度路径信号失去重试唤醒导致网格/单图永久卡在 `"…"` / `"正在读取图片…"` 的问题（记录丢弃路径并在任务释放槽位后定向唤醒；取消保留在屏单元时通过 `AfterFrame` 延迟通知，零 `OwnedWrites`）。
+  - 将 RAW 候选 JPEG 探针升级为跨任意长度 APP/ICC/XMP 段的 `Seek` 跳段解析器，明确拒绝 12/14-bit 无损 Bayer `SOF3` 条带（杜绝 Canon CR2 / 无损 DNG 整块读入 24 MB 传感器数据），并为大体积 RAW 单图视图补上极小缩略图（`≤256px`）单次兜底回退保护。
+- **修复 3 项 P1 缺陷**：
+  - 将 `gridView` 的 `AfterFrame` 改为两阶段状态机，等待第 2 帧完成目标行布局并卸载第 0 行后再打开 `scrollReady`，彻底避免顶部行无效缩略图抢占解码队列（且已缓存单元免闪烁直显）。
+  - 网格视图内切换排序或筛选条件时自动将当前选中照片滚回视野内。
+  - 将 `zoomEdgeSig` 升级为携带照片路径的状态并在网格切换/`OnActivate` 时归零，修复从网格打开新照片后放大不触发高分辨率重解码的问题。
+- **P2 加固与性能打磨**：`Esc` 从网格切回单图统一走 `toggleGrid` 取消排队缩略图、`reconcileSelection` 移至切网格前、JPEG 解码补齐 120 MP 像素上限防护、CR3 盒内 SOI 改为 3 字节匹配 `0xff 0xd8 0xff`、小体积 RAF 免二次打开、TIFF `readIFD` 增加环检测、`readPhotoMetadata` 改用 `defer pool.Put`、`pruneImageCache` 剪枝不可见路径信号，以及 `>=2×` 区域平均转置分支升级为 32×32 分块并行消除跨核伪共享。
+
 ## 0.1.20
 
 - **全格式 RAW 预览引擎全面提速（NEF/NRW/ARW/CR2/CR3/RAF/ORF/RW2/DNG/PEF/SRW）**：

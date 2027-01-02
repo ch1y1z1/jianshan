@@ -166,10 +166,48 @@ func (a *app) clearImages() {
 	}
 	a.images = make(map[imageKey]*imageEntry)
 	a.imagesByPath = make(map[string]map[imageKey]*imageEntry)
+	clear(a.droppedPaths)
+	clear(a.pendingWakePaths)
 	a.lruHead = [2]*imageEntry{}
 	a.lruTail = [2]*imageEntry{}
 	a.cacheBytes = [2]int64{}
 	a.indexedImages = 0
+}
+
+// wakeDroppedPaths retries paths whose decode job was dropped when a worker
+// queue was temporarily full. Only paths still tracked by mounted UI cells
+// receive a targeted signal notification.
+func (a *app) wakeDroppedPaths(limit int) {
+	if len(a.droppedPaths) == 0 || limit <= 0 {
+		return
+	}
+	woken := 0
+	for path := range a.droppedPaths {
+		delete(a.droppedPaths, path)
+		if _, tracked := a.imagePathSigs[path]; tracked {
+			a.notifyImagePath(path)
+			woken++
+			if woken >= limit {
+				break
+			}
+		}
+	}
+}
+
+// flushPendingWakes delivers path notifications deferred from computeVisible /
+// pruneImageCache during reactive reads, running safely inside AfterFrame.
+func (a *app) flushPendingWakes() {
+	if len(a.pendingWakePaths) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(a.pendingWakePaths))
+	for path := range a.pendingWakePaths {
+		paths = append(paths, path)
+	}
+	clear(a.pendingWakePaths)
+	for _, path := range paths {
+		a.notifyImagePath(path)
+	}
 }
 
 // ensureImageIndex stays synchronized even if tests populate a.images directly.
@@ -272,6 +310,9 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 		a.touchImageEntry(ready)
 		return ready.bitmap, ready.err, false
 	}
+	if a.onImageRequest != nil {
+		a.onImageRequest(p.Path, large)
+	}
 	if a.win == nil {
 		return nil, nil, false
 	}
@@ -282,10 +323,15 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	a.putImage(key, e)
 	select {
 	case a.previewQueue(large, urgent, background) <- job:
+		delete(a.droppedPaths, p.Path)
 	default:
 		a.deleteImage(key)
 		cancel()
-		// The visible cells retry on the frame produced by the next completion.
+		// Remember dropped visible requests so processPreviewJob wakes them
+		// via their per-path signal as soon as a worker finishes a slot.
+		if !background {
+			a.droppedPaths[p.Path] = struct{}{}
+		}
 	}
 	return nil, nil, true
 }
@@ -526,6 +572,7 @@ func (a *app) processPreviewJob(job previewJob) {
 			a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 		}
 		a.notifyImagePath(job.key.path)
+		a.wakeDroppedPaths(8)
 	})
 }
 
@@ -746,6 +793,9 @@ func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
 		}
 		w, h = cfg.Width, cfg.Height
 	}
+	if w <= 0 || h <= 0 || int64(w)*int64(h) > 120_000_000 {
+		return nil, errors.New("图片尺寸超过当前版本的读取范围")
+	}
 	denom := 1
 	maxDimension := max(w, h)
 	// Allow a 6.25% margin (15/16) when choosing hardware-like IDCT scaling:
@@ -849,6 +899,85 @@ func downscaleAndOrientRGBA(src *image.RGBA, dstW, dstH, o int) *image.RGBA {
 			x0s[dx] = sx0 * 4
 			x1s[dx] = sx1 * 4
 		}
+		if o >= 5 {
+			// Partition along dx (disjoint destination rows outY) in 32x32 tiles
+			// so parallel workers never share destination cache lines.
+			const tile = 32
+			y0s := make([]int, dstH)
+			y1s := make([]int, dstH)
+			for dy := 0; dy < dstH; dy++ {
+				sy0 := (dy * srcH) / dstH
+				sy1 := ((dy + 1) * srcH) / dstH
+				if sy1 <= sy0 {
+					sy1 = sy0 + 1
+				}
+				y0s[dy] = sy0
+				y1s[dy] = sy1
+			}
+			runAreaTransposed := func(dxStart, dxEnd int) {
+				for tx := dxStart; tx < dxEnd; tx += tile {
+					txEnd := min(tx+tile, dxEnd)
+					for ty := 0; ty < dstH; ty += tile {
+						tyEnd := min(ty+tile, dstH)
+						for dx := tx; dx < txEnd; dx++ {
+							sx0b, sx1b := x0s[dx], x1s[dx]
+							cols := uint32((sx1b - sx0b) >> 2)
+							var outY int
+							if o == 5 || o == 6 {
+								outY = dx
+							} else {
+								outY = dstW - 1 - dx
+							}
+							rowBase := outY * dstStride
+							for dy := ty; dy < tyEnd; dy++ {
+								sy0, sy1 := y0s[dy], y1s[dy]
+								cnt := uint32(sy1-sy0) * cols
+								half := cnt >> 1
+								var sr, sg, sb, sa uint32
+								for sy := sy0; sy < sy1; sy++ {
+									sRow := srcPix[baseOff+sy*srcStride : baseOff+sy*srcStride+sx1b]
+									for sx := sx0b; sx < sx1b; sx += 4 {
+										sr += uint32(sRow[sx])
+										sg += uint32(sRow[sx+1])
+										sb += uint32(sRow[sx+2])
+										sa += uint32(sRow[sx+3])
+									}
+								}
+								var outX int
+								if o == 5 || o == 8 {
+									outX = dy
+								} else {
+									outX = dstH - 1 - dy
+								}
+								px := uint32((sr+half)/cnt) | uint32((sg+half)/cnt)<<8 | uint32((sb+half)/cnt)<<16 | uint32((sa+half)/cnt)<<24
+								binary.LittleEndian.PutUint32(dstPix[rowBase+outX*4:], px)
+							}
+						}
+					}
+				}
+			}
+			workers := parallelTileWorkers(dstW * dstH)
+			if workers <= 1 {
+				runAreaTransposed(0, dstW)
+				return dst
+			}
+			var wg sync.WaitGroup
+			chunk := (dstW + workers - 1) / workers
+			for w := 0; w < workers; w++ {
+				x0 := w * chunk
+				x1 := min(x0+chunk, dstW)
+				if x0 >= x1 {
+					break
+				}
+				wg.Add(1)
+				go func(a, b int) {
+					defer wg.Done()
+					runAreaTransposed(a, b)
+				}(x0, x1)
+			}
+			wg.Wait()
+			return dst
+		}
 		runAreaRange := func(dyStart, dyEnd int) {
 			for dy := dyStart; dy < dyEnd; dy++ {
 				sy0 := (dy * srcH) / dstH
@@ -867,14 +996,6 @@ func downscaleAndOrientRGBA(src *image.RGBA, dstW, dstH, o int) *image.RGBA {
 					dOff, dStep = (dstH-1-dy)*dstStride+(dstW-1)*4, -4
 				case 4:
 					dOff, dStep = (dstH-1-dy)*dstStride, 4
-				case 5:
-					dOff, dStep = dy*4, dstStride
-				case 6:
-					dOff, dStep = (dstH-1-dy)*4, dstStride
-				case 7:
-					dOff, dStep = (dstW-1)*dstStride+(dstH-1-dy)*4, -dstStride
-				case 8:
-					dOff, dStep = (dstW-1)*dstStride+dy*4, -dstStride
 				}
 				for dx := 0; dx < dstW; dx++ {
 					sx0b, sx1b := x0s[dx], x1s[dx]

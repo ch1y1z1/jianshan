@@ -251,6 +251,18 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 // that cannot be shown in the new result. Ready images survive sorting;
 // pending work is canceled so the new viewport schedules its requests first.
 func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
+	if len(a.imagePathSigs) > len(visibleIdx) {
+		for path := range a.imagePathSigs {
+			if _, keep := visibleIdx[path]; !keep {
+				delete(a.imagePathSigs, path)
+			}
+		}
+	}
+	for path := range a.droppedPaths {
+		if _, keep := visibleIdx[path]; !keep {
+			delete(a.droppedPaths, path)
+		}
+	}
 	if len(a.images) == 0 {
 		return
 	}
@@ -262,6 +274,12 @@ func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
 				entry.cancel()
 			}
 			a.deleteImage(key)
+			if keep && entry.pending {
+				// Re-wake reused in-viewport cells on AfterFrame so they
+				// re-enqueue after the old queue is drained (avoiding writes
+				// inside reactive reads).
+				a.pendingWakePaths[key.path] = struct{}{}
+			}
 		}
 	}
 	// All queued requests belong to the previous viewport. Empty the queue
@@ -588,12 +606,12 @@ func (a *app) currentVisibleIndexTracked(items []photo) int {
 func (a *app) selectVisible(items []photo, n int) {
 	if len(items) == 0 {
 		a.selectedPathSig.Set("")
-		a.zoomEdgeSig.Set(0)
+		a.zoomEdgeSig.Set(zoomEdgeState{})
 		return
 	}
 	n = max(0, min(n, len(items)-1))
 	a.selectedPathSig.Set(items[n].Path)
-	a.zoomEdgeSig.Set(0)
+	a.zoomEdgeSig.Set(zoomEdgeState{})
 }
 
 func (a *app) reconcileSelection() {

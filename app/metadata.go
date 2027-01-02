@@ -376,6 +376,7 @@ type tiffReader struct {
 	little     bool
 	followNext bool
 	isRW2      bool
+	visited    map[int]bool
 }
 
 func parseTIFF(data []byte, m metadata) metadata {
@@ -390,7 +391,7 @@ func parseTIFFWithOptions(data []byte, m metadata, followNext bool) metadata {
 	if len(data) < 8 || (string(data[:2]) != "II" && string(data[:2]) != "MM") {
 		return m
 	}
-	r := tiffReader{b: data, little: string(data[:2]) == "II", followNext: followNext}
+	r := tiffReader{b: data, little: string(data[:2]) == "II", followNext: followNext, visited: make(map[int]bool, 8)}
 	magic := r.u16(2)
 	// Standard TIFF (42), Panasonic RW2 (85), Olympus ORF ("RO"/"RS").
 	if magic != 42 && magic != 85 && magic != 0x4f52 && magic != 0x5352 {
@@ -422,8 +423,11 @@ func (r tiffReader) u32(off int) uint32 {
 }
 
 func (r tiffReader) readIFD(off int, m metadata, depth int) metadata {
-	if depth > 4 || off < 0 || off+2 > len(r.b) {
+	if depth > 4 || off < 0 || off+2 > len(r.b) || r.visited[off] {
 		return m
+	}
+	if r.visited != nil {
+		r.visited[off] = true
 	}
 	count := int(r.u16(off))
 	base := off + 2
