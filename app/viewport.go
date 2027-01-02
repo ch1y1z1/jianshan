@@ -294,6 +294,9 @@ func (a *app) photoCanvas(c *ui.Context) {
 	})
 	canvas.OnScroll(a.photoScroll)
 	canvas.OnPinch(a.photoPinch)
+	if !c.FocusTakesText() && !a.settingsOpenSig.Peek() && !a.folderBrowserOpenSig.Peek() {
+		canvas.Focus()
+	}
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		bm := a.currentBitmap
 		if bm == nil {

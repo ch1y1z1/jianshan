@@ -274,8 +274,19 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 	for i := range out {
 		visIdx[out[i].Path] = i
 	}
+	sameVisibleOrder := a.lastFolderGen == a.folderGen && len(out) == len(a.visible)
+	if sameVisibleOrder {
+		for i := range out {
+			if out[i].Path != a.visible[i].Path {
+				sameVisibleOrder = false
+				break
+			}
+		}
+	}
 	metadataOnlyRefresh := a.lastFolderGen == a.folderGen && !cullChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc
-	a.pruneImageCache(out, visIdx, metadataOnlyRefresh)
+	if !sameVisibleOrder {
+		a.pruneImageCache(out, visIdx, metadataOnlyRefresh)
+	}
 	a.visible, a.visibleIndex, a.visibleValid = out, visIdx, true
 	a.lastFolderGen = a.folderGen
 	a.lastPhotosRev, a.lastPickedRev = photosRev, pickedRev
@@ -304,32 +315,31 @@ func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int, metada
 			}
 		}
 	}
-	if len(a.images) == 0 {
-		return
-	}
-	a.ensureImageIndex()
-	for key, entry := range a.images {
-		_, keep := visibleIdx[key.path]
-		if !keep {
-			if entry.cancel != nil {
-				entry.cancel()
+	if len(a.images) > 0 {
+		a.ensureImageIndex()
+		for key, entry := range a.images {
+			_, keep := visibleIdx[key.path]
+			if !keep {
+				if entry.cancel != nil {
+					entry.cancel()
+				}
+				a.deleteImage(key)
+			} else if !metadataOnlyRefresh && entry.pending {
+				if entry.cancel != nil {
+					entry.cancel()
+				}
+				a.deleteImage(key)
+				// Re-wake reused in-viewport cells on AfterFrame so they
+				// re-enqueue after the old queue is drained (avoiding writes
+				// inside reactive reads).
+				a.pendingWakePaths[key.path] = struct{}{}
 			}
-			a.deleteImage(key)
-		} else if !metadataOnlyRefresh && entry.pending {
-			if entry.cancel != nil {
-				entry.cancel()
-			}
-			a.deleteImage(key)
-			// Re-wake reused in-viewport cells on AfterFrame so they
-			// re-enqueue after the old queue is drained (avoiding writes
-			// inside reactive reads).
-			a.pendingWakePaths[key.path] = struct{}{}
 		}
 	}
 	if !metadataOnlyRefresh {
-		// All queued requests belong to the previous viewport. Empty the queue
-		// now, so a full queue of canceled work cannot prevent a new frame from
-		// enqueueing images (canceled workers publish no completion frame).
+		// Always drain stale queued jobs even when a.images is already empty
+		// (e.g. immediately after a folder switch) so canceled jobs from a
+		// previous directory cannot saturate channels and starve new decodes.
 		a.drainPreviewQueues()
 	}
 }

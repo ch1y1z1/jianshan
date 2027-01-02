@@ -223,7 +223,7 @@ func readPhotoMetadataWithStat(path, ext string) (metadata, int64, time.Time, bo
 	}
 	prefix := buf[:n]
 	m := metadataFromBytes(prefix, ext)
-	if m.Orientation == 0 {
+	if m.Orientation == 0 || m.ISO == "" {
 		m = readSeekedMetadata(path, ext, prefix, m)
 	}
 	return m, stSize, stMod, hasStat, nil

@@ -59,6 +59,24 @@ func (a *app) view() {
 		w := c.Size().Get().Width
 		return w > 0 && w < 760
 	})
+	compactBar := ui.NewMemo(func() bool {
+		w := c.Size().Get().Width
+		return w > 0 && w < 960
+	})
+	compactStage := ui.NewMemo(func() bool {
+		w := c.Size().Get().Width
+		if w <= 0 {
+			return false
+		}
+		if w < 760 {
+			return true
+		}
+		stageW := w
+		if a.infoOpenSig.Get() {
+			stageW = w * (100 - a.infoPercentSig.Get()) / 100
+		}
+		return stageW < 760
+	})
 
 	root := ui.Column().Style(
 		s.Width(s.Fill),
@@ -68,6 +86,8 @@ func (a *app) view() {
 		if len(files) > 0 {
 			a.loadFolderAsync(files[0])
 		}
+	}).OnKey(func(k ui.KeyEvent) bool {
+		return a.handleShiftedPhysicalKey(k, c.FocusTakesText())
 	})
 
 	root.Children(func() {
@@ -146,7 +166,37 @@ func (a *app) view() {
 			ui.Shortcut(ui.Cmd, ui.Key0, func() { a.viewer.reset(); a.notifyViewport() })
 		})
 
-		a.compactToolbar(c)
+		a.compactToolbar(c, narrow, compactBar)
+		// On narrow screens (e.g. portrait mobile/tablet), place the culling
+		// filter capsule on its own clean row so neither bar overflows.
+		ui.Show(func() bool {
+			if !narrow.Get() {
+				return false
+			}
+			_ = a.photosRevSig.Get()
+			return len(a.photos) > 0
+		}, func() {
+			ui.Row().Style(
+				s.Shrink(0),
+				s.Padding(5, 10),
+				s.Gap(6),
+				s.Wrap(true),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Background(s.Palette.Background),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(s.Palette.Border),
+			).Children(func() {
+				a.cullFilterCapsule(compactBar)
+				ui.Text(func() string {
+					items := a.visiblePhotosTracked()
+					if a.modeSig.Get() == viewSingle && len(items) > 0 {
+						return fmt.Sprintf("%d / %d", a.currentVisibleIndexTracked(items)+1, len(items))
+					}
+					return fmt.Sprintf("%d 张", len(items))
+				}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+			})
+		})
 		ui.Show(a.toolsOpenSig, func() {
 			a.toolsBar()
 		})
@@ -169,9 +219,9 @@ func (a *app) view() {
 
 		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 			ui.Show(narrow, func() {
-				a.photoContent(c)
+				a.photoContent(c, narrow, compactStage)
 			}, func() {
-				ui.SplitPercent(a.infoPercentSig, func() { a.photoContent(c) }, func() { a.infoPanel() }).
+				ui.SplitPercent(a.infoPercentSig, func() { a.photoContent(c, narrow, compactStage) }, func() { a.infoPanel() }).
 					Second().
 					Collapsed(func() bool { return !a.infoOpenSig.Get() }).
 					Style(s.Width(s.Fill), s.Height(s.Fill))
@@ -218,6 +268,27 @@ func (a *app) view() {
 			})
 		})
 	})
+}
+
+func (a *app) handleShiftedPhysicalKey(k ui.KeyEvent, focusTakesText bool) bool {
+	// On macOS, AppKit's charactersIgnoringModifiers still applies Shift to
+	// digits/punctuation ("!@#$%", "+"), so MyGo delivers KeyUnknown with the
+	// physical key position instead of matching ui.Shortcut(Shift, Key1..5).
+	if focusTakesText || a.settingsOpenSig.Peek() || a.folderBrowserOpenSig.Peek() {
+		return false
+	}
+	if k.Key == ui.KeyUnknown && k.Mods == ui.Shift {
+		if k.Physical >= ui.Key1 && k.Physical <= ui.Key5 {
+			a.rateCurrentAdvance(uint8(k.Physical-ui.Key1+1), true)
+			return true
+		}
+		if k.Physical == ui.KeyEqual && a.modeSig.Peek() == viewSingle {
+			a.viewer.zoomCenter(1.25)
+			a.notifyViewport()
+			return true
+		}
+	}
+	return false
 }
 
 func makeDarkTheme() *ui.Theme {
@@ -303,7 +374,7 @@ func iconButton(label string, icon *ui.SVG, active func() bool) ui.Element {
 	return b
 }
 
-func (a *app) compactToolbar(c *ui.Context) {
+func (a *app) compactToolbar(c *ui.Context, narrow, compactBar *ui.Memo[bool]) {
 	minH := float32(44)
 	if isAndroid {
 		minH = 52
@@ -313,9 +384,9 @@ func (a *app) compactToolbar(c *ui.Context) {
 		s.Shrink(0),
 		s.Padding(func() s.Edges {
 			t := c.TitleBar().Get()
-			return s.Edges{Top: 0, Right: max(12, t.Right+8), Bottom: 0, Left: max(12, t.Left+10)}
+			return s.Edges{Top: 0, Right: max(10, t.Right+8), Bottom: 0, Left: max(10, t.Left+10)}
 		}),
-		s.Gap(6),
+		s.Gap(4),
 		s.Align(s.Center),
 		s.Background(s.Palette.Background),
 		s.BorderWidth(0, 0, 1, 0),
@@ -326,10 +397,17 @@ func (a *app) compactToolbar(c *ui.Context) {
 	}
 	tb.Children(func() {
 		folder := ui.ButtonBase().Style(
-			s.Gap(8),
-			s.Padding(6, 8),
+			s.Gap(6),
+			s.Padding(6, 7),
 			s.Radius(5),
-			s.MaxWidth(220),
+			s.Shrink(1),
+			s.MinWidth(52),
+			s.MaxWidth(func() s.Length {
+				if narrow.Get() || compactBar.Get() {
+					return 120
+				}
+				return 220
+			}),
 			s.Align(s.Center),
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 			s.Pressed(s.Background(s.Palette.SurfacePressed)),
@@ -344,15 +422,20 @@ func (a *app) compactToolbar(c *ui.Context) {
 			return dir + "  ⌘O"
 		}).OnClick(a.openFolder)
 		folder.Children(func() {
-			ui.Icon(iconFolder).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted))
+			ui.Icon(iconFolder).Style(s.Width(16), s.Height(16), s.Shrink(0), s.TextColor(s.Palette.TextMuted))
 			ui.Text(a.updateFolderLabelTracked).Style(s.FontSize(13), s.NoWrap(true), s.MaxLines(1), s.MinWidth(0))
 		})
 		ui.Show(a.loadingSig, func() {
 			ui.Spinner().Style(s.Width(14), s.Height(14)).Label("读取文件夹")
 		})
 		ui.Spacer()
-		a.cullFilterCapsule()
+		ui.Show(func() bool { return !narrow.Get() }, func() {
+			a.cullFilterCapsule(compactBar)
+		})
 		ui.Show(func() bool {
+			if narrow.Get() || compactBar.Get() {
+				return false
+			}
 			_ = a.photosRevSig.Get()
 			return len(a.photos) > 0
 		}, func() {
@@ -368,7 +451,7 @@ func (a *app) compactToolbar(c *ui.Context) {
 			f := a.trackFilter()
 			return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw
 		}, func() {
-			ui.Button("筛选中").Style(s.FontSize(11), s.TextColor(s.Palette.Accent)).OnClick(func() {
+			ui.Button("筛选中").Style(s.FontSize(11), s.Padding(3, 7), s.TextColor(s.Palette.Accent)).OnClick(func() {
 				a.setToolsOpen(true)
 				a.filterOpenSig.Set(true)
 			})
@@ -376,17 +459,19 @@ func (a *app) compactToolbar(c *ui.Context) {
 		ui.Show(func() bool { return a.modeSig.Get() == viewSingle }, func() {
 			iconButton("网格", iconGrid, nil).OnClick(a.toggleGrid)
 		}, func() {
-			iconButton("减小缩略图", iconMinus, nil).
-				Tooltip("减小缩略图 · Ctrl + 滚轮向下").
-				Disabled(func() bool { return a.gridSizeSig.Get() <= minGridSize }).
-				OnClick(func() { a.resizeThumbnails(a.gridSizeSig.Peek() - gridSizeStep) })
-			iconButton("增大缩略图", iconPlus, nil).
-				Tooltip("增大缩略图 · Ctrl + 滚轮向上").
-				Disabled(func() bool { return a.gridSizeSig.Get() >= maxGridSize }).
-				OnClick(func() { a.resizeThumbnails(a.gridSizeSig.Peek() + gridSizeStep) })
-			iconButton("复原缩略图", iconReset, nil).
-				Tooltip("复原缩略图大小").
-				OnClick(a.resetThumbnails)
+			ui.Show(func() bool { return !narrow.Get() && !compactBar.Get() }, func() {
+				iconButton("减小缩略图", iconMinus, nil).
+					Tooltip("减小缩略图 · Ctrl + 滚轮向下").
+					Disabled(func() bool { return a.gridSizeSig.Get() <= minGridSize }).
+					OnClick(func() { a.resizeThumbnails(a.gridSizeSig.Peek() - gridSizeStep) })
+				iconButton("增大缩略图", iconPlus, nil).
+					Tooltip("增大缩略图 · Ctrl + 滚轮向上").
+					Disabled(func() bool { return a.gridSizeSig.Get() >= maxGridSize }).
+					OnClick(func() { a.resizeThumbnails(a.gridSizeSig.Peek() + gridSizeStep) })
+				iconButton("复原缩略图", iconReset, nil).
+					Tooltip("复原缩略图大小").
+					OnClick(a.resetThumbnails)
+			})
 			iconButton("单图", iconSingle, nil).OnClick(a.toggleGrid)
 		})
 		iconButton("信息", iconInfo, a.infoOpenSig.Get).OnClick(a.toggleInfo)
@@ -432,9 +517,17 @@ func (a *app) toolsBar() {
 			})
 			ui.Show(func() bool {
 				_ = a.pickedRevSig.Get()
-				return a.hasAnyCullMarks()
+				_ = a.photosRevSig.Get()
+				_ = a.trackFilter()
+				cnt, _ := a.batchDragSummary()
+				return cnt > 0
 			}, func() {
 				ui.Button("导出已选").Disabled(a.exportingSig).OnClick(a.exportPickedAsync)
+			})
+			ui.Show(func() bool {
+				_ = a.pickedRevSig.Get()
+				return a.hasAnyCullMarks()
+			}, func() {
 				ui.Button("清空标记").OnClick(a.clearPicks)
 			})
 			ui.Spacer()
@@ -479,12 +572,50 @@ func (a *app) formatMenu() {
 }
 
 func (a *app) filterPanel() {
+	// Route flag checkboxes through synced proxy signals so toggling them from
+	// the filter panel obeys the exact same mutual-exclusion rules and 0-pick
+	// guard as the top-bar culling capsule.
+	onlyPickedBox := ui.NewSignal(a.onlyPickedSig.Peek())
+	ui.Watch(onlyPickedBox.Get, func(on, _ bool) {
+		if on == a.onlyPickedSig.Peek() {
+			return
+		}
+		if on && a.pickedCount() == 0 {
+			onlyPickedBox.Set(false)
+			a.setStatus("还没有已选照片，按 P 或点「留用」即可标记", false)
+			return
+		}
+		if on {
+			a.setFlagFilter(flagPicked)
+		} else {
+			a.onlyPickedSig.Set(false)
+		}
+	})
+	ui.Watch(a.onlyPickedSig.Get, func(on, _ bool) {
+		if onlyPickedBox.Peek() != on {
+			onlyPickedBox.Set(on)
+		}
+	})
+
+	hideRejectedBox := ui.NewSignal(a.hideRejectedSig.Peek())
+	ui.Watch(hideRejectedBox.Get, func(on, _ bool) {
+		if on == a.hideRejectedSig.Peek() {
+			return
+		}
+		a.toggleHideRejected()
+	})
+	ui.Watch(a.hideRejectedSig.Get, func(on, _ bool) {
+		if hideRejectedBox.Peek() != on {
+			hideRejectedBox.Set(on)
+		}
+	})
+
 	ui.Column().Style(s.Padding(0, 14, 10), s.Gap(6)).Children(func() {
 		ui.Row().Style(s.Gap(10), s.Wrap(true), s.Align(s.Center)).Children(func() {
 			ui.SearchField(a.filterQuerySig).Placeholder("搜索文件名").Label("搜索文件名").Style(s.Width(200))
 			ui.Checkbox(a.filterOnlyRawSig, "仅 RAW")
-			ui.Checkbox(a.onlyPickedSig, "仅已选")
-			ui.Checkbox(a.hideRejectedSig, "隐藏已排除")
+			ui.Checkbox(onlyPickedBox, "仅已选")
+			ui.Checkbox(hideRejectedBox, "隐藏已排除")
 			ui.Checkbox(a.filterHasISOSig, "ISO 范围")
 			ui.TextInput(a.isoMinTextSig).Label("最小 ISO").Placeholder("最小").Disabled(func() bool { return !a.filterHasISOSig.Get() }).Style(s.Width(70))
 			ui.Text("—").Style(s.TextColor(s.Palette.TextMuted))
@@ -496,14 +627,14 @@ func (a *app) filterPanel() {
 	})
 }
 
-func (a *app) photoContent(c *ui.Context) {
+func (a *app) photoContent(c *ui.Context, narrow, compactStage *ui.Memo[bool]) {
 	ui.Show(func() bool { return len(a.visiblePhotosTracked()) == 0 }, func() {
 		a.emptyView()
 	}, func() {
 		ui.Show(func() bool { return a.modeSig.Get() == viewGrid }, func() {
 			a.gridView()
 		}, func() {
-			a.imageStage(c)
+			a.imageStage(c, narrow, compactStage)
 		})
 	})
 }
@@ -552,7 +683,7 @@ type stageOutcome struct {
 
 const fullResPreheatDelay = 350 * time.Millisecond
 
-func (a *app) imageStage(c *ui.Context) {
+func (a *app) imageStage(c *ui.Context, narrow, compactStage *ui.Memo[bool]) {
 	navH := float32(44)
 	if isAndroid {
 		navH = 52
@@ -650,163 +781,202 @@ func (a *app) imageStage(c *ui.Context) {
 		a.cancelFullResTimer()
 	})
 
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Background(s.Hex("#111315"))).Children(func() {
-		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Show(func() bool { return stage.Get().state == "image" }, func() {
-				a.photoCanvas(c)
-			}, func() {
-				ui.Show(func() bool { return stage.Get().state == "error" }, func() {
-					ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(16)).Children(func() {
-						ui.Text("无法显示这张图片").Style(s.TextColor(s.Hex("#eceeeb")))
-						ui.Show(func() bool { return stage.Get().errText != "" }, func() {
-							ui.Text(func() string { return stage.Get().errText }).Style(s.MaxWidth(500), s.MaxLines(3), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	// Keep the dark photo stage under its own dark theme so switching the app
+	// to Light Mode never paints glaring white borders or dim accents inside the
+	// dark canvas and bottom controls.
+	ui.Themed(makeDarkTheme()).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Background(s.Hex("#111315"))).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Show(func() bool { return stage.Get().state == "image" }, func() {
+					a.photoCanvas(c)
+				}, func() {
+					ui.Show(func() bool { return stage.Get().state == "error" }, func() {
+						ui.Column().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(8), s.Padding(16)).Children(func() {
+							ui.Text("无法显示这张图片").Style(s.TextColor(s.Hex("#eceeeb")))
+							ui.Show(func() bool { return stage.Get().errText != "" }, func() {
+								ui.Text(func() string { return stage.Get().errText }).Style(s.MaxWidth(500), s.MaxLines(3), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							})
+							ui.Show(func() bool {
+								msg := strings.ToLower(stage.Get().errText)
+								return strings.Contains(msg, "input/output error") || strings.Contains(msg, "no such file")
+							}, func() {
+								ui.Text("外置读卡器连接可能已断开，插稳后可点重试").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							})
+							ui.Button("重试").OnClick(func() {
+								if p, ok := a.selectedPhoto(); ok {
+									a.retryPhoto(p.Path)
+								}
+							})
 						})
-						ui.Show(func() bool {
-							msg := strings.ToLower(stage.Get().errText)
-							return strings.Contains(msg, "input/output error") || strings.Contains(msg, "no such file")
-						}, func() {
-							ui.Text("外置读卡器连接可能已断开，插稳后可点重试").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					}, func() {
+						ui.Text("正在读取图片…").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
+					})
+				})
+
+				// Subtle non-blocking top-left HUD showing active flag & star rating.
+				ui.Row().Style(
+					s.Position(s.Absolute),
+					s.Top(12),
+					s.Left(14),
+					s.Gap(6),
+					s.Align(s.Center),
+				).PassThrough(func() bool { return true }).Children(func() {
+					ui.Show(func() bool {
+						_ = a.pickedRevSig.Get()
+						return a.isPicked(a.selectedPathSig.Get())
+					}, func() {
+						ui.Row().Style(
+							s.Padding(3, 8),
+							s.Radius(12),
+							s.Gap(4),
+							s.Align(s.Center),
+							s.Background(s.Palette.Accent.Alpha(.9)),
+						).Children(func() {
+							ui.Icon(iconPick).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.AccentText))
+							ui.Text("已选").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
 						})
-						ui.Button("重试").OnClick(func() {
-							if p, ok := a.selectedPhoto(); ok {
-								a.retryPhoto(p.Path)
-							}
+					})
+					ui.Show(func() bool {
+						_ = a.pickedRevSig.Get()
+						return a.isRejected(a.selectedPathSig.Get())
+					}, func() {
+						ui.Row().Style(
+							s.Padding(3, 8),
+							s.Radius(12),
+							s.Gap(4),
+							s.Align(s.Center),
+							s.Background(s.Hex("#d97a7a").Alpha(.88)),
+						).Children(func() {
+							ui.Icon(iconReject).Style(s.Width(11), s.Height(11), s.TextColor(s.Hex("#240c0c")))
+							ui.Text("已排除").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Hex("#240c0c")))
 						})
 					})
-				}, func() {
-					ui.Text("正在读取图片…").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
-				})
-			})
-
-			// Subtle non-blocking top-left HUD showing active flag & star rating.
-			ui.Row().Style(
-				s.Position(s.Absolute),
-				s.Top(12),
-				s.Left(14),
-				s.Gap(6),
-				s.Align(s.Center),
-			).PassThrough(func() bool { return true }).Children(func() {
-				ui.Show(func() bool {
-					_ = a.pickedRevSig.Get()
-					return a.isPicked(a.selectedPathSig.Get())
-				}, func() {
-					ui.Row().Style(
-						s.Padding(3, 8),
-						s.Radius(12),
-						s.Gap(4),
-						s.Align(s.Center),
-						s.Background(s.Palette.Accent.Alpha(.9)),
-					).Children(func() {
-						ui.Icon(iconPick).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.AccentText))
-						ui.Text("已选").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+					ui.Show(func() bool {
+						_ = a.pickedRevSig.Get()
+						return a.photoRating(a.selectedPathSig.Get()) > 0
+					}, func() {
+						ui.Box().Style(
+							s.Padding(3, 8),
+							s.Radius(12),
+							s.Background(s.Hex("#141618").Alpha(.82)),
+							s.BorderWidth(1),
+							s.BorderColor(s.Hex("#d7be82").Alpha(.35)),
+						).Children(func() {
+							ui.Text(func() string {
+								_ = a.pickedRevSig.Get()
+								return strings.Repeat("★", int(a.photoRating(a.selectedPathSig.Get())))
+							}).Style(s.FontSize(11), s.TextColor(s.Hex("#d7be82")))
+						})
 					})
 				})
-				ui.Show(func() bool {
-					_ = a.pickedRevSig.Get()
-					return a.isRejected(a.selectedPathSig.Get())
-				}, func() {
-					ui.Row().Style(
-						s.Padding(3, 8),
-						s.Radius(12),
-						s.Gap(4),
-						s.Align(s.Center),
-						s.Background(s.Hex("#d97a7a").Alpha(.88)),
-					).Children(func() {
-						ui.Icon(iconReject).Style(s.Width(11), s.Height(11), s.TextColor(s.Hex("#240c0c")))
-						ui.Text("已排除").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Hex("#240c0c")))
+
+				// Desktop hover edge navigation (disabled on Android touchscreens where
+				// horizontal swipes and bottom buttons navigate without hover overlays).
+				if !isAndroid {
+					ui.Show(func() bool {
+						items := a.visiblePhotosTracked()
+						return a.currentVisibleIndexTracked(items) > 0
+					}, func() {
+						a.edgeNavigation(c, false, "上一张", iconLeft, func() { a.selectRelative(-1) })
 					})
-				})
-				ui.Show(func() bool {
-					_ = a.pickedRevSig.Get()
-					return a.photoRating(a.selectedPathSig.Get()) > 0
-				}, func() {
-					ui.Box().Style(
-						s.Padding(3, 8),
-						s.Radius(12),
-						s.Background(s.Hex("#141618").Alpha(.82)),
-						s.BorderWidth(1),
-						s.BorderColor(s.Hex("#d7be82").Alpha(.35)),
-					).Children(func() {
-						ui.Text(func() string {
-							_ = a.pickedRevSig.Get()
-							return strings.Repeat("★", int(a.photoRating(a.selectedPathSig.Get())))
-						}).Style(s.FontSize(11), s.TextColor(s.Hex("#d7be82")))
+					ui.Show(func() bool {
+						items := a.visiblePhotosTracked()
+						idx := a.currentVisibleIndexTracked(items)
+						return idx >= 0 && idx < len(items)-1
+					}, func() {
+						a.edgeNavigation(c, true, "下一张", iconRight, func() { a.selectRelative(1) })
 					})
-				})
-			})
-
-			// Desktop hover edge navigation (disabled on Android touchscreens where
-			// horizontal swipes and bottom buttons navigate without hover overlays).
-			if !isAndroid {
-				ui.Show(func() bool {
-					items := a.visiblePhotosTracked()
-					return a.currentVisibleIndexTracked(items) > 0
-				}, func() {
-					a.edgeNavigation(c, false, "上一张", iconLeft, func() { a.selectRelative(-1) })
-				})
-				ui.Show(func() bool {
-					items := a.visiblePhotosTracked()
-					idx := a.currentVisibleIndexTracked(items)
-					return idx >= 0 && idx < len(items)-1
-				}, func() {
-					a.edgeNavigation(c, true, "下一张", iconRight, func() { a.selectRelative(1) })
-				})
-			}
-		})
-
-		ui.Row().Style(s.Height(navH), s.Shrink(0), s.Padding(0, 10), s.Align(s.Center), s.Gap(6)).Children(func() {
-			iconButton("上一张", iconLeft, nil).
-				Disabled(func() bool {
-					items := a.visiblePhotosTracked()
-					return a.currentVisibleIndexTracked(items) <= 0
-				}).
-				OnClick(func() { a.selectRelative(-1) })
-			iconButton("下一张", iconRight, nil).
-				Disabled(func() bool {
-					items := a.visiblePhotosTracked()
-					idx := a.currentVisibleIndexTracked(items)
-					return idx < 0 || idx >= len(items)-1
-				}).
-				OnClick(func() { a.selectRelative(1) })
-
-			ui.Text(func() string {
-				if p, ok := a.selectedPhotoTracked(); ok {
-					return p.Name
 				}
-				return ""
-			}).Style(s.FontSize(11), s.TextColor(s.Hex("#a0aaa3")), s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
+			})
 
-			// Unified Scheme 2 culling capsule: [✕ 排除 | ✓ 留用 | ☆☆☆☆☆] + 自动下一张.
-			a.singleCullControls()
+			// On narrow screens (e.g. Android portrait), render culling controls on
+			// their own centered row with touch-sized targets so nothing clips.
+			ui.Show(narrow, func() {
+				ui.Row().Style(s.Shrink(0), s.Padding(4, 8, 2), s.Justify(s.Center), s.Align(s.Center)).Children(func() {
+					a.singleCullControls(compactStage, true)
+				})
+			})
 
-			if isAndroid {
-				iconButton("分享照片", iconShare, nil).Tooltip("分享当前或已选照片").OnClick(a.shareTargetPhotos)
-				iconButton("导出照片", iconExport, nil).
-					Tooltip("导出当前或已选照片到 jianshan-picked/").
-					Disabled(a.exportingSig).
-					OnClick(a.exportPickedAsync)
-			} else {
-				ui.Button("拖出单图").Style(s.FontSize(11)).Tooltip("按住拖出当前单张照片到其他应用").DragDataFrom(func() transfer.Data {
-					if p, ok := a.selectedPhoto(); ok {
-						if data, err := transfer.FileData(p.Path); err == nil {
-							return data
-						}
+			ui.Row().Style(s.Height(navH), s.Shrink(0), s.Padding(0, 8), s.Align(s.Center), s.Gap(4)).Children(func() {
+				iconButton("上一张", iconLeft, nil).
+					Disabled(func() bool {
+						items := a.visiblePhotosTracked()
+						return a.currentVisibleIndexTracked(items) <= 0
+					}).
+					OnClick(func() { a.selectRelative(-1) })
+				iconButton("下一张", iconRight, nil).
+					Disabled(func() bool {
+						items := a.visiblePhotosTracked()
+						idx := a.currentVisibleIndexTracked(items)
+						return idx < 0 || idx >= len(items)-1
+					}).
+					OnClick(func() { a.selectRelative(1) })
+
+				ui.Text(func() string {
+					if p, ok := a.selectedPhotoTracked(); ok {
+						return p.Name
 					}
-					return transfer.Data{}
-				})
-			}
+					return ""
+				}).Style(s.FontSize(11), s.TextColor(s.Hex("#a0aaa3")), s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
 
-			ready := func() bool {
-				_ = a.viewportRevSig.Get()
-				_ = a.imageRevSig.Get()
-				if path := a.selectedPathSig.Get(); path != "" {
-					_ = a.imagePathSignal(path).Get()
+				// Inline Scheme 2 culling capsule on desktop; compact stage hides
+				// button text labels so zoom controls stay visible even at 760px.
+				ui.Show(func() bool { return !narrow.Get() }, func() {
+					a.singleCullControls(compactStage, false)
+				})
+
+				if isAndroid {
+					iconButton("分享照片", iconShare, nil).Tooltip("分享当前或已选照片").OnClick(a.shareTargetPhotos)
+					iconButton("导出照片", iconExport, nil).
+						Tooltip("导出当前或已选照片到 jianshan-picked/").
+						Disabled(a.exportingSig).
+						OnClick(a.exportPickedAsync)
+				} else {
+					dragSingle := func() transfer.Data {
+						if p, ok := a.selectedPhoto(); ok {
+							if data, err := transfer.FileData(p.Path); err == nil {
+								return data
+							}
+						}
+						return transfer.Data{}
+					}
+					ui.Show(compactStage, func() {
+						iconButton("拖出单图", iconDragOut, nil).
+							Tooltip("按住拖出当前单张照片到其他应用").
+							DragDataFrom(dragSingle)
+					}, func() {
+						ui.Button("拖出单图").Style(s.FontSize(11), s.Padding(4, 9)).
+							Tooltip("按住拖出当前单张照片到其他应用").
+							DragDataFrom(dragSingle)
+					})
 				}
-				return a.viewer.width > 0
-			}
-			iconButton("缩小", iconMinus, nil).Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.zoomCenter(.8); a.notifyViewport() })
-			ui.Button("适合窗口").Style(s.FontSize(11), s.MinWidth(68)).Label("适合窗口").Tooltip("适合当前屏幕显示区域").Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.reset(); a.notifyViewport() })
-			iconButton("放大", iconPlus, nil).Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.zoomCenter(1.25); a.notifyViewport() })
+
+				ready := func() bool {
+					_ = a.viewportRevSig.Get()
+					_ = a.imageRevSig.Get()
+					if path := a.selectedPathSig.Get(); path != "" {
+						_ = a.imagePathSignal(path).Get()
+					}
+					return a.viewer.width > 0
+				}
+				iconButton("缩小", iconMinus, nil).Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.zoomCenter(.8); a.notifyViewport() })
+				ui.Button(func() string {
+					if compactStage.Get() {
+						return "适合"
+					}
+					return "适合窗口"
+				}).Style(
+					s.FontSize(11),
+					s.Padding(4, 8),
+					s.MinWidth(func() s.Length {
+						if compactStage.Get() {
+							return 44
+						}
+						return 68
+					}),
+				).Label("适合窗口").Tooltip("适合当前屏幕显示区域").Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.reset(); a.notifyViewport() })
+				iconButton("放大", iconPlus, nil).Disabled(func() bool { return !ready() }).OnClick(func() { a.viewer.zoomCenter(1.25); a.notifyViewport() })
+			})
 		})
 	})
 }
@@ -1111,18 +1281,25 @@ func (a *app) gridView() {
 		grid.CellSize(sz, sz-10)
 	})
 
-	// When sort order or filters change while staying in grid view, scroll the
-	// selected photo back into view so it does not jump off-screen.
+	// When sort order or filters change while staying in grid view (or when
+	// re-rating under sortRating), scroll the selected photo back into view.
 	type gridOrderKey struct {
-		sort   sortMode
-		desc   bool
-		filter filterState
+		sort      sortMode
+		desc      bool
+		filter    filterState
+		ratingRev uint64
 	}
 	ui.Watch(func() gridOrderKey {
+		sm := a.sortSig.Get()
+		var rRev uint64
+		if sm == sortRating {
+			rRev = a.pickedRevSig.Get()
+		}
 		return gridOrderKey{
-			sort:   a.sortSig.Get(),
-			desc:   a.sortDescSig.Get(),
-			filter: a.trackFilter(),
+			sort:      sm,
+			desc:      a.sortDescSig.Get(),
+			filter:    a.trackFilter(),
+			ratingRev: rRev,
 		}
 	}, func(_, _ gridOrderKey) {
 		if !grid.Valid() {
@@ -1371,14 +1548,14 @@ func (a *app) folderBrowserSheet() {
 	})
 }
 
-func (a *app) cullFilterCapsule() {
+func (a *app) cullFilterCapsule(compact *ui.Memo[bool]) {
 	ui.Show(func() bool {
 		_ = a.photosRevSig.Get()
 		return len(a.photos) > 0
 	}, func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 			ui.Row().Style(
-				s.Background(s.Hex("#111315")),
+				s.Background(s.Palette.Surface),
 				s.BorderWidth(1),
 				s.BorderColor(s.Palette.Border),
 				s.Radius(7),
@@ -1386,13 +1563,19 @@ func (a *app) cullFilterCapsule() {
 				s.Gap(2),
 				s.Align(s.Center),
 			).Children(func() {
+				segPad := func() s.Edges {
+					if compact.Get() {
+						return s.Edges{Top: 0, Right: 6, Bottom: 0, Left: 6}
+					}
+					return s.Edges{Top: 0, Right: 8, Bottom: 0, Left: 8}
+				}
 				// 1. All photos button
 				allActive := func() bool {
 					return !a.onlyPickedSig.Get() && !a.onlyRejectedSig.Get() && a.minRatingSig.Get() == 0 && !a.hideRejectedSig.Get()
 				}
 				ui.ButtonBase().Style(
 					s.Height(24),
-					s.Padding(0, 8),
+					s.Padding(segPad),
 					s.Radius(5),
 					s.Align(s.Center),
 					s.Justify(s.Center),
@@ -1421,7 +1604,7 @@ func (a *app) cullFilterCapsule() {
 				// 2. Picked filter toggle button
 				ui.ButtonBase().Style(
 					s.Height(24),
-					s.Padding(0, 8),
+					s.Padding(segPad),
 					s.Radius(5),
 					s.Gap(4),
 					s.Align(s.Center),
@@ -1484,7 +1667,10 @@ func (a *app) cullFilterCapsule() {
 					textColor := s.Palette.TextMuted
 					switch hdr.tone {
 					case 1:
-						textColor = s.Hex("#d7be82")
+						textColor = s.Hex("#b88e2e")
+						if a.themeModeSig.Peek() != 1 {
+							textColor = s.Hex("#d7be82")
+						}
 					case 2:
 						textColor = s.Hex("#d97a7a")
 					case 3:
@@ -1510,6 +1696,10 @@ func (a *app) cullFilterCapsule() {
 						}
 						m.Separator()
 						m.Item(fmt.Sprintf("仅看已排除 (%d)", a.rejectedCount())).Checked(onlyRej).OnClick(func() {
+							if !a.onlyRejectedSig.Peek() && a.rejectedCount() == 0 {
+								a.setStatus("还没有已排除照片，按 X 或点「排除」即可标记", false)
+								return
+							}
 							a.setFlagFilter(flagRejected)
 						})
 						m.Item("隐藏已排除照片").Checked(hideRej).OnClick(a.toggleHideRejected)
@@ -1517,7 +1707,17 @@ func (a *app) cullFilterCapsule() {
 							m.Separator()
 							m.Item("清空全部标记与星级").OnClick(a.clearPicks)
 						}
-					}).Label("星级筛选").Style(s.FontSize(11), s.TextColor(textColor))
+					}).Label("星级筛选").Style(
+						s.Height(24),
+						s.Padding(segPad),
+						s.Radius(5),
+						s.Background(s.Transparent),
+						s.BorderWidth(0),
+						s.FontSize(11),
+						s.TextColor(textColor),
+						s.Hover(s.Background(s.Palette.SurfaceHover)),
+						s.Pressed(s.Background(s.Palette.SurfacePressed)),
+					)
 				})
 			})
 
@@ -1539,7 +1739,7 @@ func (a *app) cullFilterCapsule() {
 				}, func() {
 					ui.ButtonBase().Style(
 						s.Height(26),
-						s.Padding(0, 9),
+						s.Padding(0, 8),
 						s.Radius(6),
 						s.Gap(4),
 						s.Align(s.Center),
@@ -1561,7 +1761,11 @@ func (a *app) cullFilterCapsule() {
 					}).Children(func() {
 						ui.Icon(iconDragOut).Style(s.Width(12), s.Height(12))
 						ui.Text(func() string {
-							return dragSummary.Get().label
+							st := dragSummary.Get()
+							if compact.Get() {
+								return fmt.Sprintf("拖出 (%d)", st.count)
+							}
+							return st.label
 						}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.NoWrap(true))
 					})
 				})
@@ -1570,20 +1774,33 @@ func (a *app) cullFilterCapsule() {
 	})
 }
 
-func (a *app) singleCullControls() {
-	ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+func (a *app) singleCullControls(compactStage *ui.Memo[bool], touchRow bool) {
+	btnH := float32(24)
+	starW := float32(22)
+	iconSz := float32(12)
+	starIconSz := float32(13)
+	if touchRow || isAndroid {
+		btnH = 34
+		starW = 32
+		iconSz = 15
+		starIconSz = 16
+	}
+	showLabels := func() bool {
+		return !isAndroid && !touchRow && !compactStage.Get()
+	}
+	ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 		ui.Row().Style(
-			s.Background(s.Hex("#121416")),
+			s.Background(s.Hex("#17191b")),
 			s.BorderWidth(1),
 			s.BorderColor(s.Palette.Border),
 			s.Radius(7),
-			s.Padding(2, 6),
-			s.Gap(3),
+			s.Padding(2, 5),
+			s.Gap(2),
 			s.Align(s.Center),
 		).Children(func() {
 			// Reject button (X)
 			ui.ButtonBase().Style(
-				s.Height(24),
+				s.Height(btnH),
 				s.Padding(0, 7),
 				s.Radius(5),
 				s.Gap(4),
@@ -1607,15 +1824,15 @@ func (a *app) singleCullControls() {
 			).Label("排除照片").Tooltip("标记为排除 (X) · Shift+X 自动下一张").OnClick(func() {
 				a.toggleRejectCurrentAdvance(false)
 			}).Children(func() {
-				ui.Icon(iconReject).Style(s.Width(12), s.Height(12))
-				if !isAndroid {
+				ui.Icon(iconReject).Style(s.Width(iconSz), s.Height(iconSz))
+				ui.Show(showLabels, func() {
 					ui.Text("排除").Style(s.FontSize(11), s.NoWrap(true))
-				}
+				})
 			})
 
 			// Pick button (P)
 			ui.ButtonBase().Style(
-				s.Height(24),
+				s.Height(btnH),
 				s.Padding(0, 7),
 				s.Radius(5),
 				s.Gap(4),
@@ -1639,20 +1856,20 @@ func (a *app) singleCullControls() {
 			).Label("留用照片").Tooltip("标记为留用已选 (P) · Shift+P 自动下一张").OnClick(func() {
 				a.togglePickCurrentAdvance(false)
 			}).Children(func() {
-				ui.Icon(iconPick).Style(s.Width(12), s.Height(12))
-				if !isAndroid {
+				ui.Icon(iconPick).Style(s.Width(iconSz), s.Height(iconSz))
+				ui.Show(showLabels, func() {
 					ui.Text("留用").Style(s.FontSize(11), s.NoWrap(true))
-				}
+				})
 			})
 
-			ui.Box().Style(s.Width(1), s.Height(14), s.Background(s.Palette.Border), s.Margin(0, 3))
+			ui.Box().Style(s.Width(1), s.Height(14), s.Background(s.Palette.Border), s.Margin(0, 2))
 
 			// 1-5 Star rating buttons
 			for st := uint8(1); st <= 5; st++ {
 				star := st
 				ui.ButtonBase().Style(
-					s.Width(22),
-					s.Height(24),
+					s.Width(starW),
+					s.Height(btnH),
 					s.Radius(4),
 					s.Align(s.Center),
 					s.Justify(s.Center),
@@ -1671,9 +1888,9 @@ func (a *app) singleCullControls() {
 						_ = a.pickedRevSig.Get()
 						return a.photoRating(a.selectedPathSig.Get()) >= star
 					}, func() {
-						ui.Icon(iconStarFilled).Style(s.Width(13), s.Height(13))
+						ui.Icon(iconStarFilled).Style(s.Width(starIconSz), s.Height(starIconSz))
 					}, func() {
-						ui.Icon(iconStarOutline).Style(s.Width(13), s.Height(13))
+						ui.Icon(iconStarOutline).Style(s.Width(starIconSz), s.Height(starIconSz))
 					})
 				})
 			}
@@ -1681,7 +1898,7 @@ func (a *app) singleCullControls() {
 
 		// Auto-advance toggle (A)
 		ui.ButtonBase().Style(
-			s.Height(26),
+			s.Height(btnH+2),
 			s.Padding(0, 7),
 			s.Radius(5),
 			s.Gap(4),
@@ -1708,10 +1925,10 @@ func (a *app) singleCullControls() {
 			}),
 			s.Hover(s.Background(s.Palette.SurfaceHover)),
 		).Label("自动下一张").Tooltip("打标或打星后自动跳到下一张 (A)").OnClick(a.toggleAutoAdvance).Children(func() {
-			ui.Icon(iconAutoNext).Style(s.Width(12), s.Height(12))
-			if !isAndroid {
+			ui.Icon(iconAutoNext).Style(s.Width(iconSz), s.Height(iconSz))
+			ui.Show(showLabels, func() {
 				ui.Text("自动下一张").Style(s.FontSize(11), s.NoWrap(true))
-			}
+			})
 		})
 	})
 }

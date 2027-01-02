@@ -609,6 +609,7 @@ func (a *app) loadFolderAsync(path string) {
 	a.generation++
 	generation, ctx, win := a.generation, a.ctx, a.win
 	a.clearImages()
+	a.drainPreviewQueues()
 	clear(a.imagePathSigs)
 	clear(a.cullPathSigs)
 	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
@@ -645,6 +646,12 @@ func (a *app) loadFolderAsync(path string) {
 			if err != nil {
 				a.setStatus(fmt.Sprintf("无法打开文件夹：%v", err), true)
 				return
+			}
+			// If reloading the same folder while the user made live culling edits
+			// during the async scan, keep the newer in-memory marks instead of
+			// overwriting them with the slightly earlier disk snapshot.
+			if a.dir != "" && canonicalFolderKey(dir) == canonicalFolderKey(a.dir) && a.hasAnyCullMarks() {
+				loadedCull = a.snapshotFolderCull()
 			}
 			a.setPhotosWithCull(dir, photos, selectedPath, loadedCull)
 			a.modeSig.Set(viewSingle)

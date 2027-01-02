@@ -269,7 +269,8 @@ func (a *app) togglePickCurrentAdvance(forceAdvance bool) {
 	prevIdx := a.currentVisibleIndex(prevItems)
 	wasPicked := a.isPicked(p.Path)
 	a.togglePick(p.Path)
-	if (forceAdvance || a.autoAdvanceSig.Peek()) && !wasPicked {
+	leftVisible := a.visibleIndexForPath(a.visiblePhotos(), p.Path) < 0
+	if leftVisible || ((forceAdvance || a.autoAdvanceSig.Peek()) && !wasPicked) {
 		a.advanceAfterCull(prevItems, prevIdx)
 	}
 }
@@ -283,7 +284,8 @@ func (a *app) toggleRejectCurrentAdvance(forceAdvance bool) {
 	prevIdx := a.currentVisibleIndex(prevItems)
 	wasRejected := a.isRejected(p.Path)
 	a.toggleReject(p.Path)
-	if (forceAdvance || a.autoAdvanceSig.Peek()) && !wasRejected {
+	leftVisible := a.visibleIndexForPath(a.visiblePhotos(), p.Path) < 0
+	if leftVisible || ((forceAdvance || a.autoAdvanceSig.Peek()) && !wasRejected) {
 		a.advanceAfterCull(prevItems, prevIdx)
 	}
 }
@@ -296,7 +298,8 @@ func (a *app) clearFlagCurrentAdvance(forceAdvance bool) {
 	prevItems := a.visiblePhotos()
 	prevIdx := a.currentVisibleIndex(prevItems)
 	a.setPhotoFlag(p.Path, flagNone)
-	if forceAdvance || a.autoAdvanceSig.Peek() {
+	leftVisible := a.visibleIndexForPath(a.visiblePhotos(), p.Path) < 0
+	if leftVisible || forceAdvance || a.autoAdvanceSig.Peek() {
 		a.advanceAfterCull(prevItems, prevIdx)
 	}
 }
@@ -314,7 +317,8 @@ func (a *app) rateCurrentAdvance(rating uint8, forceAdvance bool) {
 	} else {
 		a.togglePhotoRating(p.Path, rating)
 	}
-	if (forceAdvance || a.autoAdvanceSig.Peek()) && rating > 0 && prevRating != rating {
+	leftVisible := a.visibleIndexForPath(a.visiblePhotos(), p.Path) < 0
+	if leftVisible || ((forceAdvance || a.autoAdvanceSig.Peek()) && rating > 0 && prevRating != rating) {
 		a.advanceAfterCull(prevItems, prevIdx)
 	}
 }
@@ -379,17 +383,20 @@ func (a *app) clearPicks() {
 	a.flushCullStore()
 }
 
+func (a *app) hasActiveCullFilter() bool {
+	return a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || a.minRatingSig.Peek() > 0 || (a.hideRejectedSig.Peek() && len(a.rejected) > 0)
+}
+
 // batchDragSummary returns the target count and button label with zero slice
 // allocations (O(1) when no non-cull filter is active), leaving full path
 // slice construction to batchDragPaths only when a drag or export actually starts.
 func (a *app) batchDragSummary() (int, string) {
-	cullFiltered := a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || a.minRatingSig.Peek() > 0
-	if cullFiltered {
+	if a.hasActiveCullFilter() {
 		n := len(a.visiblePhotos())
 		if n == 0 {
 			return 0, ""
 		}
-		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 {
+		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 && !a.hideRejectedSig.Peek() {
 			return n, fmt.Sprintf("拖出已选 (%d)", n)
 		}
 		return n, fmt.Sprintf("拖出筛选 (%d)", n)
@@ -408,16 +415,15 @@ func (a *app) batchDragSummary() (int, string) {
 		}
 	}
 	if n == 0 {
-		n = len(a.picked)
+		return 0, ""
 	}
 	return n, fmt.Sprintf("拖出已选 (%d)", n)
 }
 
 // batchDragPaths returns the file paths for the top-bar quick drag-out pill:
-// active culling filter results take precedence; otherwise all picked photos.
+// active culling filter results take precedence; otherwise visible picked photos.
 func (a *app) batchDragPaths() (paths []string, label string) {
-	cullFiltered := a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || a.minRatingSig.Peek() > 0
-	if cullFiltered {
+	if a.hasActiveCullFilter() {
 		vis := a.visiblePhotos()
 		if len(vis) == 0 {
 			return nil, ""
@@ -426,7 +432,7 @@ func (a *app) batchDragPaths() (paths []string, label string) {
 		for i := range vis {
 			out[i] = vis[i].Path
 		}
-		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 {
+		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 && !a.hideRejectedSig.Peek() {
 			return out, fmt.Sprintf("拖出已选 (%d)", len(out))
 		}
 		return out, fmt.Sprintf("拖出筛选 (%d)", len(out))
@@ -436,13 +442,6 @@ func (a *app) batchDragPaths() (paths []string, label string) {
 		for _, p := range a.visiblePhotos() {
 			if a.picked[p.Path] {
 				out = append(out, p.Path)
-			}
-		}
-		if len(out) == 0 {
-			for _, p := range a.photos {
-				if a.picked[p.Path] {
-					out = append(out, p.Path)
-				}
 			}
 		}
 		if len(out) > 0 {

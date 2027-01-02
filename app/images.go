@@ -634,7 +634,14 @@ func (a *app) processPreviewJob(job previewJob) {
 		if err == nil && res.hasMeta {
 			a.applyPhotoMetadata(job.photo.Path, res.meta)
 		}
-		a.trimImages(job.key.large, job.key)
+		// Never let a background adjacent preload evict the currently viewed
+		// photo on tiny budgets (e.g. Android 64 MB): only protect keep for
+		// foreground requests or full-res upgrades of currentPath.
+		keepKey := job.key
+		if job.entry.background && job.key.path != a.selectedPathSig.Peek() {
+			keepKey = imageKey{}
+		}
+		a.trimImages(job.key.large, keepKey)
 		if a.settingsOpenSig.Peek() {
 			a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 		}

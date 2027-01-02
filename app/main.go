@@ -34,6 +34,15 @@ func main() {
 	a.useUpdater()
 	mygo.App.OnMemoryWarning(a.handleMemoryWarning)
 	mygo.App.OnActivate(func(bool) { a.onAppActivate() })
+	mygo.App.OnQuit(func() {
+		a.flushUISettings()
+		a.flushCullStore()
+	})
+	mygo.App.OnSaveState(func() []byte {
+		a.flushUISettings()
+		a.flushCullStore()
+		return nil
+	})
 	mygo.App.WhenReady(func() {
 		platformCleanupShareCache()
 		if cacheDir, err := mygo.App.Path(mygo.PathCache); err == nil && cacheDir != "" {

@@ -237,3 +237,180 @@ func TestCullStorePersistenceAndConcurrency(t *testing.T) {
 	wg.Wait()
 	store.Flush()
 }
+
+func TestMacOSShiftDigitPhysicalKeyAndFilterAdvance(t *testing.T) {
+	a := newApp()
+	defer a.cancel()
+	now := time.Now()
+	p1 := testPhoto("01.nef", ".nef", now)
+	p2 := testPhoto("02.nef", ".nef", now.Add(time.Minute))
+	p3 := testPhoto("03.nef", ".nef", now.Add(2*time.Minute))
+	p4 := testPhoto("04.nef", ".nef", now.Add(3*time.Minute))
+	seedPhotos(a, p1, p2, p3, p4)
+
+	// P1-1: macOS AppKit delivers Shift+1..5 as KeyUnknown + Physical Key1..Key5.
+	if !a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key5, Mods: ui.Shift}, false) {
+		t.Fatal("handleShiftedPhysicalKey did not take Shift+5")
+	}
+	if a.photoRating(p1.Path) != 5 || a.selectedPath() != p2.Path {
+		t.Fatalf("macOS Shift+5 failed: rating=%d sel=%q", a.photoRating(p1.Path), a.selectedPath())
+	}
+	// When focus takes text (e.g. search field), do not intercept.
+	if a.handleShiftedPhysicalKey(ui.KeyEvent{Key: ui.KeyUnknown, Physical: ui.Key4, Mods: ui.Shift}, true) {
+		t.Fatal("handleShiftedPhysicalKey intercepted while focusTakesText=true")
+	}
+
+	// P1-2: Removing current photo under active filter advances to neighbor (NOT index 0),
+	// even when autoAdvance is OFF.
+	a.autoAdvanceSig.Set(false)
+	a.setPhotoFlag(p1.Path, flagPicked)
+	a.setPhotoFlag(p2.Path, flagPicked)
+	a.setPhotoFlag(p3.Path, flagPicked)
+	a.setPhotoFlag(p4.Path, flagPicked)
+	a.setFlagFilter(flagPicked)
+	a.selectVisible(a.visiblePhotos(), 2) // p3
+	a.togglePickCurrentAdvance(false)     // unpick p3 -> leaves onlyPicked
+	if a.selectedPath() != p4.Path {
+		t.Fatalf("unpick under onlyPicked jumped to %q, want neighbor %q", a.selectedPath(), p4.Path)
+	}
+
+	// Hide-rejected + X on index 1 moves to index 2 (not index 0).
+	a.setFlagFilter(flagNone)
+	a.toggleHideRejected()
+	a.selectVisible(a.visiblePhotos(), 1) // p2
+	a.toggleRejectCurrentAdvance(false)
+	if a.selectedPath() != p3.Path {
+		t.Fatalf("reject under hideRejected jumped to %q, want neighbor %q", a.selectedPath(), p3.Path)
+	}
+
+	// Min rating >= 4 + Key0 on middle photo moves to neighbor (not index 0).
+	a.setFlagFilter(flagNone)
+	a.setPhotoRating(p1.Path, 4)
+	a.setPhotoRating(p2.Path, 4)
+	a.setPhotoRating(p3.Path, 4)
+	a.setPhotoRating(p4.Path, 4)
+	a.setMinRatingFilter(4)
+	a.selectVisible(a.visiblePhotos(), 2) // p3
+	a.rateCurrentAdvance(0, false)
+	if a.selectedPath() != p4.Path {
+		t.Fatalf("clear rating under minRating=4 jumped to %q, want neighbor %q", a.selectedPath(), p4.Path)
+	}
+}
+
+func TestFilterPanelMutualExclusionToolsBarAndLayouts(t *testing.T) {
+	a := newApp()
+	defer a.cancel()
+	now := time.Now()
+	p1 := testPhoto("01.jpg", ".jpg", now)
+	p2 := testPhoto("02.jpg", ".jpg", now.Add(time.Minute))
+	p3 := testPhoto("03.jpg", ".jpg", now.Add(2*time.Minute))
+	seedPhotos(a, p1, p2, p3)
+
+	tt := ui.NewTester(a.view, 1100, 720)
+	tt.Frame()
+
+	// P2-1: Rejecting p2 alone (0 picks, no filter) shows 清空标记 but NOT 导出已选.
+	a.setPhotoFlag(p2.Path, flagRejected)
+	a.setToolsOpen(true)
+	a.filterOpenSig.Set(true)
+	tt.Frame()
+	if !tt.HasText("清空标记") {
+		t.Fatal("清空标记 missing when rejected mark exists")
+	}
+	if tt.HasText("导出已选") {
+		t.Fatal("导出已选 should not show when 0 picks and no active cull filter")
+	}
+
+	// P1-3: Checking 仅已选 in filterPanel with 0 picks must stay false with hint.
+	if err := tt.Click("仅已选"); err != nil {
+		t.Fatalf("click 仅已选: %v", err)
+	}
+	tt.Frame()
+	if a.onlyPickedSig.Peek() || !tt.HasText("还没有已选照片，按 P 或点「留用」即可标记") {
+		t.Fatalf("0-pick checkbox guard failed: onlyPicked=%v texts=%v", a.onlyPickedSig.Peek(), tt.Texts())
+	}
+
+	// P1-3: With onlyRejected active, checking 仅已选 (after picking p1) must clear onlyRejected.
+	a.setPhotoFlag(p1.Path, flagPicked)
+	a.setFlagFilter(flagRejected)
+	tt.Frame()
+	if err := tt.Click("仅已选"); err != nil {
+		t.Fatalf("click 仅已选 with onlyRejected: %v", err)
+	}
+	tt.Frame()
+	if !a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || len(a.visiblePhotos()) != 1 {
+		t.Fatalf("filterPanel 仅已选 did not clear onlyRejected: picked=%v rej=%v vis=%d",
+			a.onlyPickedSig.Peek(), a.onlyRejectedSig.Peek(), len(a.visiblePhotos()))
+	}
+
+	// P2-4: hideRejected with rejected photos enables batchDragPaths for keepers.
+	a.setFlagFilter(flagNone)
+	a.toggleHideRejected()
+	tt.Frame()
+	if paths, lbl := a.batchDragPaths(); len(paths) != 2 || lbl != "拖出筛选 (2)" {
+		t.Fatalf("hideRejected batchDragPaths = %v %q, want 2 keepers", paths, lbl)
+	}
+	a.setFlagFilter(flagNone)
+	a.setToolsOpen(false)
+	a.filterOpenSig.Set(false)
+
+	// P1-4 & P1-5: Light theme + 760px min desktop width (with info open) & 412px narrow portrait
+	// must keep all right-side toolbar and zoom controls inside window bounds with zero warnings.
+	a.setThemeMode(1)
+	a.infoOpenSig.Set(true)
+	for _, tc := range []struct {
+		name string
+		w, h float32
+		grid bool
+	}{
+		{"desktop_min_760_single", 760, 520, false},
+		{"desktop_min_760_grid", 760, 520, true},
+		{"narrow_412_single", 412, 840, false},
+		{"narrow_412_grid", 412, 840, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.grid {
+				a.modeSig.Set(viewGrid)
+			} else {
+				a.modeSig.Set(viewSingle)
+			}
+			lt := ui.NewTester(a.view, tc.w, tc.h)
+			lt.Frame()
+			lt.Frame()
+			for _, label := range []string{"信息", "工具", "设置"} {
+				b, ok := lt.Find(label)
+				if !ok {
+					t.Fatalf("%s: missing toolbar control %q", tc.name, label)
+				}
+				if b.W <= 0 || b.X+b.W > tc.w+1 {
+					t.Fatalf("%s: toolbar control %q overflows width %.0f: bounds=%+v", tc.name, label, tc.w, b)
+				}
+			}
+			if !tc.grid {
+				for _, label := range []string{"留用照片", "排除照片", "适合窗口", "放大"} {
+					b, ok := lt.Find(label)
+					if !ok {
+						t.Fatalf("%s: missing single-view control %q", tc.name, label)
+					}
+					if b.W <= 0 || b.X+b.W > tc.w+1 {
+						t.Fatalf("%s: single-view control %q overflows width %.0f: bounds=%+v", tc.name, label, tc.w, b)
+					}
+				}
+			}
+			if u := lt.Untracked(); len(u) > 0 {
+				t.Fatalf("%s: unexpected untracked reads: %v", tc.name, u)
+			}
+			if w := lt.OwnedWrites(); len(w) > 0 {
+				t.Fatalf("%s: unexpected owned writes: %v", tc.name, w)
+			}
+		})
+	}
+
+	// P1-6: pruneImageCache drains stale queued jobs even when a.images is empty.
+	a.clearImages()
+	a.jobs <- previewJob{key: imageKey{path: p1.Path, large: false, edge: thumbnailEdge}}
+	a.pruneImageCache(nil, map[string]int{}, false)
+	if len(a.jobs) != 0 {
+		t.Fatalf("pruneImageCache left %d stale jobs in queue when a.images was empty", len(a.jobs))
+	}
+}
