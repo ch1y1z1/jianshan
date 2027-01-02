@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -110,8 +111,9 @@ func readJPEGThumbnail(ctx context.Context, path string) ([]byte, error) {
 }
 
 // readJPEGThumbnailWithMeta reads the EXIF IFD1 thumbnail together with the
-// parent JPEG's EXIF metadata (including IFD0 Orientation) from the same
-// bounded prefix read so portrait thumbnails orient correctly without extra I/O.
+// parent JPEG's EXIF metadata (including IFD0 Orientation). It reads 64 KiB
+// first (4x less I/O on camera cards) and only expands to 256 KiB when leading
+// APP/ICC headers push APP1/SOF past 64 KiB.
 func readJPEGThumbnailWithMeta(ctx context.Context, path string) (jpegThumbnail, error) {
 	if err := ctx.Err(); err != nil {
 		return jpegThumbnail{}, err
@@ -121,17 +123,97 @@ func readJPEGThumbnailWithMeta(ctx context.Context, path string) (jpegThumbnail,
 		return jpegThumbnail{}, err
 	}
 	defer f.Close()
-	// Keep this a small prefix read: JPEG APP1 EXIF segments are capped at
-	// 64 KiB by the JPEG spec, so 256 KiB covers EXIF thumbnails and leading
-	// APP headers without pulling megabytes over USB OTG.
 	bufPtr := headerBufPool256K.Get().(*[]byte)
 	defer headerBufPool256K.Put(bufPtr)
 	buf := *bufPtr
-	n, err := io.ReadFull(f, buf)
+	n, err := io.ReadFull(f, buf[:jpegHeaderReadLimit])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return jpegThumbnail{}, err
 	}
-	return jpegThumbnailWithMetaFromData(buf[:n])
+	if thumb, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
+		return thumb, nil
+	}
+	if n < jpegHeaderReadLimit {
+		return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
+	}
+	if _, needsMore := jpegPrefixNeedsSeek(buf[:n]); !needsMore {
+		return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
+	}
+	n2, err2 := io.ReadFull(f, buf[n:])
+	if err2 != nil && !errors.Is(err2, io.EOF) && !errors.Is(err2, io.ErrUnexpectedEOF) {
+		return jpegThumbnail{}, err2
+	}
+	return jpegThumbnailWithMetaFromData(buf[:n+n2])
+}
+
+// readJPEGThumbnailOrFull opens path once, tries to extract an EXIF thumbnail
+// from the first 64 KiB (expanding to 256 KiB only when headers span past 64 KiB),
+// and when no thumbnail exists continues reading the remainder of the file from
+// the same handle without closing and re-opening path.
+func readJPEGThumbnailOrFull(ctx context.Context, path string, maxBytes int64) (thumb jpegThumbnail, fullData []byte, usedThumb bool, stSize int64, stMod time.Time, hasStat bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return jpegThumbnail{}, nil, false, 0, time.Time{}, false, err
+	}
+	f, openErr := os.Open(path)
+	if openErr != nil {
+		return jpegThumbnail{}, nil, false, 0, time.Time{}, false, openErr
+	}
+	defer f.Close()
+	st, statErr := f.Stat()
+	if statErr != nil {
+		return jpegThumbnail{}, nil, false, 0, time.Time{}, false, statErr
+	}
+	if st.Size() > maxBytes {
+		return jpegThumbnail{}, nil, false, 0, time.Time{}, false, fmt.Errorf("文件超过 %.0f MB", float64(maxBytes)/(1<<20))
+	}
+	if st.Mode().IsRegular() {
+		stSize, stMod, hasStat = st.Size(), st.ModTime(), true
+	}
+
+	bufPtr := headerBufPool256K.Get().(*[]byte)
+	defer headerBufPool256K.Put(bufPtr)
+	buf := *bufPtr
+
+	n, readErr := io.ReadFull(f, buf[:jpegHeaderReadLimit])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, readErr
+	}
+	if t, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
+		return t, nil, true, stSize, stMod, hasStat, nil
+	}
+	if n == jpegHeaderReadLimit {
+		if _, needsMore := jpegPrefixNeedsSeek(buf[:n]); needsMore {
+			n2, err2 := io.ReadFull(f, buf[n:])
+			if err2 != nil && !errors.Is(err2, io.EOF) && !errors.Is(err2, io.ErrUnexpectedEOF) {
+				return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, err2
+			}
+			n += n2
+			if t, terr := jpegThumbnailWithMetaFromData(buf[:n]); terr == nil {
+				return t, nil, true, stSize, stMod, hasStat, nil
+			}
+		}
+	}
+	// No EXIF thumbnail: reuse the already-read bytes and finish reading on the same fd.
+	if hasStat && stSize <= int64(n) {
+		return jpegThumbnail{}, bytes.Clone(buf[:n]), false, stSize, stMod, hasStat, nil
+	}
+	if hasStat && stSize > 0 {
+		out := make([]byte, stSize)
+		copy(out, buf[:n])
+		remN, remErr := io.ReadFull(f, out[n:])
+		if remErr != nil && !errors.Is(remErr, io.EOF) && !errors.Is(remErr, io.ErrUnexpectedEOF) {
+			return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, remErr
+		}
+		return jpegThumbnail{}, out[:n+remN], false, stSize, stMod, hasStat, nil
+	}
+	rem, remErr := readLimited(f, maxBytes-int64(n))
+	if remErr != nil {
+		return jpegThumbnail{}, nil, false, stSize, stMod, hasStat, remErr
+	}
+	out := make([]byte, n+len(rem))
+	copy(out, buf[:n])
+	copy(out[n:], rem)
+	return jpegThumbnail{}, out, false, stSize, stMod, hasStat, nil
 }
 
 func jpegThumbnailFromData(data []byte) ([]byte, error) {
@@ -641,52 +723,99 @@ func (r *rawFileReader) rationalAt(off int64, little bool) (float64, float64, bo
 	return float64(num), float64(den), den != 0
 }
 
+// getOrBuildRawFileIndex fetches or builds the cached RAW preview & EXIF index
+// for path in a single open/stat/read pass, letting EXIF scans warm preview
+// offsets for free.
+func getOrBuildRawFileIndex(ctx context.Context, path, ext string) (*rawFileIndex, int64, time.Time, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, time.Time{}, false, err
+	}
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 16 {
+		return nil, 0, time.Time{}, false, err
+	}
+	fileSize, modTime := st.Size(), st.ModTime()
+	key := rawIndexKey{path: path, size: fileSize, modNano: modTime.UnixNano()}
+	if cached, ok := globalRawIndex.get(key); ok {
+		return cached, fileSize, modTime, true, nil
+	}
+	idx, ok := globalRawIndex.getOrBuild(ctx, key, func() (*rawFileIndex, bool) {
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return nil, false
+		}
+		defer f.Close()
+		return buildRawFileIndex(f, fileSize, ext)
+	})
+	if !ok {
+		return nil, fileSize, modTime, true, errors.New("无法解析 RAW 索引")
+	}
+	return idx, fileSize, modTime, true, nil
+}
+
+type fastRawResult struct {
+	data            []byte
+	meta            metadata
+	hasMeta         bool
+	ifd1Orientation int
+	knownW, knownH  int
+	statSize        int64
+	statMod         time.Time
+	hasStat         bool
+	ok              bool
+}
+
 // fastRawPreview locates an embedded JPEG preview directly from the RAW
 // container's header directory (TIFF IFDs/SubIFDs, Nikon & Olympus MakerNotes,
 // Fuji RAF header, or Canon CR3 THMB/PRVW/trak boxes) and seeks straight to the
 // chosen JPEG without reading the tens of megabytes of Bayer sensor data.
 func fastRawPreview(ctx context.Context, path, ext string, edge int) ([]byte, metadata, bool, bool) {
-	data, meta, hasMeta, _, ok := fastRawPreviewWithInfo(ctx, path, ext, edge)
-	return data, meta, hasMeta, ok
+	res := fastRawPreviewResult(ctx, path, ext, edge)
+	return res.data, res.meta, res.hasMeta, res.ok
 }
 
 func fastRawPreviewWithInfo(ctx context.Context, path, ext string, edge int) ([]byte, metadata, bool, int, bool) {
+	res := fastRawPreviewResult(ctx, path, ext, edge)
+	return res.data, res.meta, res.hasMeta, res.ifd1Orientation, res.ok
+}
+
+func fastRawPreviewResult(ctx context.Context, path, ext string, edge int) fastRawResult {
 	if ctx.Err() != nil {
-		return nil, metadata{}, false, 0, false
+		return fastRawResult{}
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, metadata{}, false, 0, false
+		return fastRawResult{}
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() < 16 {
-		return nil, metadata{}, false, 0, false
+		return fastRawResult{}
 	}
-	fileSize := st.Size()
-	key := rawIndexKey{path: path, size: fileSize, modNano: st.ModTime().UnixNano()}
+	fileSize, modTime := st.Size(), st.ModTime()
+	key := rawIndexKey{path: path, size: fileSize, modNano: modTime.UnixNano()}
 
 	idx, ok := globalRawIndex.getOrBuild(ctx, key, func() (*rawFileIndex, bool) {
 		return buildRawFileIndex(f, fileSize, ext)
 	})
 	if !ok || idx == nil || idx.noFastPath || len(idx.previews) == 0 {
 		if idx != nil {
-			return nil, idx.meta, idx.hasMeta, 0, false
+			return fastRawResult{meta: idx.meta, hasMeta: idx.hasMeta, statSize: fileSize, statMod: modTime, hasStat: true}
 		}
-		return nil, metadata{}, false, 0, false
+		return fastRawResult{statSize: fileSize, statMod: modTime, hasStat: true}
 	}
 	// If single-view requests a high-resolution preview on a multi-megabyte RAW
 	// whose directory only yielded a tiny EXIF thumbnail (<= 256px), fall back
 	// once to embeddedJPEG so an unrecognized MakerNote preview can be found
 	// and cached instead of degrading single-view to a blurry 160x120 mosaic.
 	if edge > thumbnailEdge && !idx.isRAF && !idx.scannedFallback && fileSize > 1<<20 && idx.maxPreviewEdge > 0 && idx.maxPreviewEdge <= 256 {
-		return nil, idx.meta, idx.hasMeta, 0, false
+		return fastRawResult{meta: idx.meta, hasMeta: idx.hasMeta, statSize: fileSize, statMod: modTime, hasStat: true}
 	}
 
 	ordered := orderRawPreviews(idx.previews, edge)
 	for _, c := range ordered {
 		if ctx.Err() != nil {
-			return nil, metadata{}, false, 0, false
+			return fastRawResult{}
 		}
 		if c.off < 0 || c.length < 16 || c.length > maxRawPreviewBytes || c.off > fileSize-c.length {
 			continue
@@ -696,11 +825,39 @@ func fastRawPreviewWithInfo(ctx context.Context, path, ext string, edge int) ([]
 		if got < len(out) || (readErr != nil && !errors.Is(readErr, io.EOF)) {
 			continue
 		}
-		if w, h, dok := jpegDimensions(out); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
-			return out, idx.meta, idx.hasMeta, c.ifd1Orientation, true
+		// Candidates in globalRawIndex already passed SOF dimension probing;
+		// check SOI bytes directly and fall back to jpegDimensions only if unprobed.
+		w, h := c.w, c.h
+		if len(out) >= 4 && out[0] == 0xff && out[1] == 0xd8 && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
+			return fastRawResult{
+				data:            out,
+				meta:            idx.meta,
+				hasMeta:         idx.hasMeta,
+				ifd1Orientation: c.ifd1Orientation,
+				knownW:          w,
+				knownH:          h,
+				statSize:        fileSize,
+				statMod:         modTime,
+				hasStat:         true,
+				ok:              true,
+			}
+		}
+		if dw, dh, dok := jpegDimensions(out); dok && dw >= 16 && dh >= 16 && int64(dw)*int64(dh) <= 120_000_000 {
+			return fastRawResult{
+				data:            out,
+				meta:            idx.meta,
+				hasMeta:         idx.hasMeta,
+				ifd1Orientation: c.ifd1Orientation,
+				knownW:          dw,
+				knownH:          dh,
+				statSize:        fileSize,
+				statMod:         modTime,
+				hasStat:         true,
+				ok:              true,
+			}
 		}
 	}
-	return nil, idx.meta, idx.hasMeta, 0, false
+	return fastRawResult{meta: idx.meta, hasMeta: idx.hasMeta, statSize: fileSize, statMod: modTime, hasStat: true}
 }
 
 func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, bool) {
@@ -715,13 +872,14 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 	header := hdrBuf[:n]
 	rr := newRawFileReader(f, fileSize, header)
 
-	rawMeta := metadataFromBytes(header, ext)
+	var rawMeta metadata
 	var cands []rawPreviewCandidate
 	isRAF := false
 
 	switch {
 	case bytes.HasPrefix(header, []byte("FUJIFILMCCD-RAW ")) && len(header) >= 92:
 		isRAF = true
+		rawMeta = parseRAFMetadata(header, metadata{})
 		off := int64(binary.BigEndian.Uint32(header[84:88]))
 		length := int64(binary.BigEndian.Uint32(header[88:92]))
 		if off >= 92 && length >= 16 && length <= maxRawPreviewBytes && off <= fileSize-length {
@@ -734,9 +892,14 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 			}
 		}
 	case len(header) >= 12 && string(header[4:8]) == "ftyp":
+		rawMeta = parseCR3Metadata(header, metadata{})
 		cands, rawMeta = collectCR3PreviewsFromReader(rr, rawMeta)
 	case len(header) >= 8 && (string(header[:2]) == "II" || string(header[:2]) == "MM"):
-		cands, rawMeta = collectTIFFPreviewsFromReader(rr, rawMeta)
+		// Single-pass full-file TIFF traversal harvests both EXIF metadata and
+		// all SubIFD/MakerNote previews without double-parsing IFD0.
+		cands, rawMeta = collectTIFFPreviewsFromReader(rr, metadata{})
+	default:
+		rawMeta = metadataFromBytes(header, ext)
 	}
 
 	if len(cands) == 0 {
@@ -1353,8 +1516,12 @@ func collectTIFFPreviewsFromReader(rr *rawFileReader, m metadata) ([]rawPreviewC
 					m.Height = max(m.Height, readTIFFInt(table, valField, typ, little))
 				}
 			case 0xa434:
-				if isPrimaryBranch && m.Lens == "" && !inline && total <= 256 {
-					m.Lens = strings.TrimSpace(rr.asciiAt(int64(readU32Slice(table, valField, little)), int(total)))
+				if isPrimaryBranch && m.Lens == "" && total <= 256 {
+					if inline {
+						m.Lens = strings.TrimSpace(strings.TrimRight(string(table[valField:valField+int(total)]), "\x00"))
+					} else {
+						m.Lens = strings.TrimSpace(rr.asciiAt(int64(readU32Slice(table, valField, little)), int(total)))
+					}
 				}
 			case 0x927c: // MakerNote (Nikon PreviewIFD 0x0011, Olympus CameraSettings 0x2020)
 				if !inline && total >= 16 && total <= 64<<20 {

@@ -36,6 +36,9 @@ func main() {
 	mygo.App.OnActivate(func(bool) { a.onAppActivate() })
 	mygo.App.WhenReady(func() {
 		platformCleanupShareCache()
+		if cacheDir, err := mygo.App.Path(mygo.PathCache); err == nil && cacheDir != "" {
+			initThumbDiskCache(filepath.Join(cacheDir, "thumbs"))
+		}
 		if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
 			a.loadUISettings(filepath.Join(dir, "ui-settings.json"))
 			a.initCullStore(filepath.Join(dir, "culling"))
@@ -57,6 +60,7 @@ func main() {
 		})
 		a.startWorkers()
 		a.win.OnClosed(func() {
+			a.flushUISettings()
 			a.flushCullStore()
 			a.cancel()
 			close(a.jobs)

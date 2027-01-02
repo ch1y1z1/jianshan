@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -16,20 +17,25 @@ func (a *app) view() {
 	ui.Effect(func() {
 		a.applyTheme(c)
 	})
-	// Load single-photo EXIF on demand when the info panel is visible.
+	// Load single-photo EXIF & stat on demand when the info panel is visible.
 	ui.Effect(func() {
 		if !a.infoOpenSig.Get() {
 			return
 		}
-		if p, ok := a.selectedPhotoTracked(); ok && !p.MetaLoaded {
+		if p, ok := a.selectedPhotoTracked(); ok && (!p.MetaLoaded || p.StatPending) {
 			a.ensurePhotoMetadataAsync(p)
 		}
 	})
-	// Populate folder-wide EXIF only when an EXIF sort or ISO filter is active.
+	// Populate folder-wide EXIF only when an EXIF sort or ISO filter is active,
+	// and folder-wide file stats only when sorting by size or modification time.
 	ui.Effect(func() {
 		_ = a.photosRevSig.Get()
-		if a.sortSig.Get().needsMetadata() || a.filterHasISOSig.Get() {
+		sm := a.sortSig.Get()
+		if sm.needsMetadata() || a.filterHasISOSig.Get() {
 			a.ensureFolderMetadataAsync()
+		}
+		if sm.needsStat() {
+			a.ensureFolderStatAsync()
 		}
 	})
 	// Reconcile selection whenever the visible photo list changes.
@@ -46,6 +52,7 @@ func (a *app) view() {
 
 	ui.AfterFrame(func() {
 		a.flushPendingWakes()
+		a.flushPendingPixelReleases()
 	})
 
 	narrow := ui.NewMemo(func() bool {
@@ -537,9 +544,13 @@ func (a *app) emptyView() {
 }
 
 type stageOutcome struct {
-	state   string // "loading", "image", "error"
-	errText string
+	state       string // "loading", "image", "error"
+	errText     string
+	fullResPath string
+	fullResEdge int
 }
+
+const fullResPreheatDelay = 350 * time.Millisecond
 
 func (a *app) imageStage(c *ui.Context) {
 	navH := float32(44)
@@ -595,9 +606,8 @@ func (a *app) imageStage(c *ui.Context) {
 			if isAndroid {
 				a.preloadAdjacent(items, idx, baseTarget)
 			}
-			a.preloadFullResolution(p, previewTarget)
 			a.updateStageBitmap(bm)
-			return stageOutcome{state: "image"}
+			return stageOutcome{state: "image", fullResPath: p.Path, fullResEdge: previewTarget}
 		case pending:
 			if placeholder != nil {
 				a.updateStageBitmap(placeholder)
@@ -613,6 +623,31 @@ func (a *app) imageStage(c *ui.Context) {
 			}
 			return stageOutcome{state: "error", errText: msg}
 		}
+	})
+
+	// Debounce full-resolution background preheating so rapid culling / flipping
+	// keeps all workers focused on upcoming previews instead of decoding 24-45 MP
+	// full-res frames for photos the user already moved past.
+	ui.Effect(func() {
+		out := stage.Get()
+		a.cancelFullResTimer()
+		if !platformEagerFullResolution() || out.fullResPath == "" {
+			return
+		}
+		targetPath := out.fullResPath
+		targetEdge := out.fullResEdge
+		a.fullResCancel = c.After(fullResPreheatDelay, func() {
+			a.fullResCancel = nil
+			if a.modeSig.Peek() != viewSingle || a.selectedPathSig.Peek() != targetPath {
+				return
+			}
+			if p, ok := a.photoByPath(targetPath); ok {
+				a.preloadFullResolution(p, targetEdge)
+			}
+		})
+	})
+	ui.OnCleanup(func() {
+		a.cancelFullResTimer()
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Background(s.Hex("#111315"))).Children(func() {
@@ -776,8 +811,8 @@ func (a *app) imageStage(c *ui.Context) {
 	})
 }
 
-// The preview only needs to cover the current photo area at screen density.
-// Bucketing keeps small window resizes from creating a new decode every frame.
+// The preview only needs to cover the current photo area at actual screen
+// density. Bucketing keeps small window resizes from decoding every frame.
 func (a *app) singlePreviewEdge(c *ui.Context) int {
 	w, h := a.viewer.viewport.W, a.viewer.viewport.H
 	if w <= 0 || h <= 0 {
@@ -787,7 +822,8 @@ func (a *app) singlePreviewEdge(c *ui.Context) int {
 			w *= (100 - a.infoPercentSig.Peek()) / 100
 		}
 	}
-	return min(imageEdgeBucket(int(max(w, h)*2)), platformMaxPreviewEdge())
+	scale := a.displayScale(c)
+	return min(imageEdgeBucket(int(max(w, h)*scale)), platformMaxPreviewEdge())
 }
 
 func (a *app) zoomedPreviewEdge(p photo, base int) int {
@@ -869,10 +905,31 @@ func (a *app) preloadAdjacent(items []photo, idx, edge int) {
 	if len(keep) == 0 {
 		return
 	}
-	for n := max(0, idx-radius); n <= min(len(items)-1, idx+radius); n++ {
-		if n != idx {
+	// Enqueue in movement-direction priority order (+1d, +2d, -1d, +3d, -2d, ...)
+	// so the immediate next photo always decodes first instead of waiting behind
+	// already-viewed backward neighbors.
+	d := a.navDir
+	if d >= 0 {
+		d = 1
+	} else {
+		d = -1
+	}
+	enqueue := func(n int) {
+		if n >= 0 && n < len(items) && n != idx {
 			a.preloadImage(items[n], edge)
 		}
+	}
+	enqueue(idx + d)
+	if radius >= 2 {
+		enqueue(idx + 2*d)
+	}
+	enqueue(idx - d)
+	for step := 3; step <= radius; step++ {
+		enqueue(idx + step*d)
+		enqueue(idx - (step-1)*d)
+	}
+	if radius >= 2 {
+		enqueue(idx - radius*d)
 	}
 }
 
@@ -976,7 +1033,7 @@ func (a *app) gridView() {
 							}
 						})
 						ui.Show(func() bool {
-							_ = a.pickedRevSig.Get()
+							_ = a.cullPathSignal(p.Path).Get()
 							return a.isRejected(p.Path)
 						}, func() {
 							ui.Box().Style(
@@ -1002,7 +1059,7 @@ func (a *app) gridView() {
 							})
 						})
 						ui.Show(func() bool {
-							_ = a.pickedRevSig.Get()
+							_ = a.cullPathSignal(p.Path).Get()
 							return a.isPicked(p.Path)
 						}, func() {
 							ui.Box().Style(
@@ -1023,11 +1080,11 @@ func (a *app) gridView() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
 						ui.Text(p.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
 						ui.Show(func() bool {
-							_ = a.pickedRevSig.Get()
+							_ = a.cullPathSignal(p.Path).Get()
 							return a.photoRating(p.Path) > 0
 						}, func() {
 							ui.Text(func() string {
-								_ = a.pickedRevSig.Get()
+								_ = a.cullPathSignal(p.Path).Get()
 								return strings.Repeat("★", int(a.photoRating(p.Path)))
 							}).Style(s.FontSize(10), s.TextColor(s.Hex("#d7be82")), s.NoWrap(true), s.Shrink(0))
 						})
@@ -1182,8 +1239,16 @@ func (a *app) infoPanel() {
 				}
 				infoRow("尺寸", dimensions)
 				infoRow("格式", p.typeLabel())
-				infoRow("大小", formatBytes(p.Size))
-				infoRow("修改时间", p.Modified.Format("2006-01-02 15:04"))
+				sizeStr := ""
+				if !p.StatPending {
+					sizeStr = formatBytes(p.Size)
+				}
+				modStr := ""
+				if !p.Modified.IsZero() {
+					modStr = p.Modified.Format("2006-01-02 15:04")
+				}
+				infoRow("大小", sizeStr)
+				infoRow("修改时间", modStr)
 				if !isAndroid {
 					ui.Divider()
 					ui.Text("快捷键：P 留用 · X 排除 · U 清除 · 1-5 星 · 0 清星 · A 自动下一张").
@@ -1392,26 +1457,43 @@ func (a *app) cullFilterCapsule() {
 					}).Style(s.FontSize(11), s.NoWrap(true))
 				})
 
-				// 3. Star & reject filter menu
-				ui.Dynamic(func() {
-					_ = a.pickedRevSig.Get()
+				// 3. Star & reject filter menu (memoized on label state so rapid
+				// P / 1-5 culling never tears down and recreates MenuButton).
+				type cullMenuHeader struct {
+					label string
+					tone  uint8 // 0 muted, 1 gold, 2 red, 3 accent
+				}
+				menuHdr := ui.NewMemo(func() cullMenuHeader {
 					minR := a.minRatingSig.Get()
 					onlyRej := a.onlyRejectedSig.Get()
 					hideRej := a.hideRejectedSig.Get()
-					label := "★ 筛选"
-					textColor := s.Palette.TextMuted
 					switch {
 					case minR > 0:
-						label = fmt.Sprintf("★%d+", minR)
-						textColor = s.Hex("#d7be82")
+						return cullMenuHeader{label: fmt.Sprintf("★%d+", minR), tone: 1}
 					case onlyRej:
-						label = fmt.Sprintf("✕ 排除 %d", a.rejectedCount())
-						textColor = s.Hex("#d97a7a")
+						_ = a.pickedRevSig.Get()
+						return cullMenuHeader{label: fmt.Sprintf("✕ 排除 %d", a.rejectedCount()), tone: 2}
 					case hideRej:
-						label = "隐藏排除"
+						return cullMenuHeader{label: "隐藏排除", tone: 3}
+					default:
+						return cullMenuHeader{label: "★ 筛选", tone: 0}
+					}
+				})
+				ui.Dynamic(func() {
+					hdr := menuHdr.Get()
+					textColor := s.Palette.TextMuted
+					switch hdr.tone {
+					case 1:
+						textColor = s.Hex("#d7be82")
+					case 2:
+						textColor = s.Hex("#d97a7a")
+					case 3:
 						textColor = s.Palette.Accent
 					}
-					ui.MenuButton(label, func(m *ui.Menu) {
+					ui.MenuButton(hdr.label, func(m *ui.Menu) {
+						minR := a.minRatingSig.Peek()
+						onlyRej := a.onlyRejectedSig.Peek()
+						hideRej := a.hideRejectedSig.Peek()
 						m.Item("不限星级").Checked(minR == 0 && !onlyRej).OnClick(func() {
 							a.setMinRatingFilter(0)
 						})
@@ -1441,12 +1523,19 @@ func (a *app) cullFilterCapsule() {
 
 			// 4. Desktop one-gesture multi-file drag-out pill
 			if !isAndroid {
-				ui.Show(func() bool {
+				type dragSummaryState struct {
+					count int
+					label string
+				}
+				dragSummary := ui.NewMemo(func() dragSummaryState {
 					_ = a.pickedRevSig.Get()
 					_ = a.photosRevSig.Get()
 					_ = a.trackFilter()
-					paths, _ := a.batchDragPaths()
-					return len(paths) > 0
+					cnt, lbl := a.batchDragSummary()
+					return dragSummaryState{count: cnt, label: lbl}
+				})
+				ui.Show(func() bool {
+					return dragSummary.Get().count > 0
 				}, func() {
 					ui.ButtonBase().Style(
 						s.Height(26),
@@ -1462,11 +1551,7 @@ func (a *app) cullFilterCapsule() {
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(s.Palette.Accent.Alpha(.22))),
 					).Label("拖出已选").Tooltip(func() string {
-						_ = a.pickedRevSig.Get()
-						_ = a.photosRevSig.Get()
-						_ = a.trackFilter()
-						paths, _ := a.batchDragPaths()
-						return fmt.Sprintf("按住拖出到 Lightroom / Photoshop 等应用（共 %d 张）", len(paths))
+						return fmt.Sprintf("按住拖出到 Lightroom / Photoshop 等应用（共 %d 张）", dragSummary.Get().count)
 					}).DragDataFrom(func() transfer.Data {
 						paths, _ := a.batchDragPaths()
 						if data, err := transfer.FileData(paths...); err == nil {
@@ -1476,11 +1561,7 @@ func (a *app) cullFilterCapsule() {
 					}).Children(func() {
 						ui.Icon(iconDragOut).Style(s.Width(12), s.Height(12))
 						ui.Text(func() string {
-							_ = a.pickedRevSig.Get()
-							_ = a.photosRevSig.Get()
-							_ = a.trackFilter()
-							_, label := a.batchDragPaths()
-							return label
+							return dragSummary.Get().label
 						}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.NoWrap(true))
 					})
 				})

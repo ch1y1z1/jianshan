@@ -47,6 +47,10 @@ func (s sortMode) needsMetadata() bool {
 	return false
 }
 
+func (s sortMode) needsStat() bool {
+	return s == sortSize || s == sortModified
+}
+
 type metadata struct {
 	Camera, Lens, ISO, Shutter, Aperture, FocalLength string
 	Captured                                          time.Time
@@ -60,6 +64,7 @@ type photo struct {
 	Modified        time.Time
 	Meta            metadata
 	MetaLoaded      bool
+	StatPending     bool
 }
 
 func (p photo) isRaw() bool       { return rawExtensions[p.Ext] }
@@ -269,8 +274,10 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 	for i := range out {
 		visIdx[out[i].Path] = i
 	}
-	a.pruneImageCache(out, visIdx)
+	metadataOnlyRefresh := a.lastFolderGen == a.folderGen && !cullChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc
+	a.pruneImageCache(out, visIdx, metadataOnlyRefresh)
 	a.visible, a.visibleIndex, a.visibleValid = out, visIdx, true
+	a.lastFolderGen = a.folderGen
 	a.lastPhotosRev, a.lastPickedRev = photosRev, pickedRev
 	a.lastFilter, a.lastSort, a.lastDescending = f, s, desc
 	return out
@@ -278,15 +285,24 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 
 // A filter can remove a large portion of the directory. Drop cached images
 // that cannot be shown in the new result. Ready images survive sorting;
-// pending work is canceled so the new viewport schedules its requests first.
-func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
-	// Move any queue-full dropped paths that remain in the new visible set into
-	// pendingWakePaths before draining queues so in-viewport cells always retry.
-	for path := range a.droppedPaths {
-		if _, keep := visibleIdx[path]; keep {
-			a.pendingWakePaths[path] = struct{}{}
+// when metadata batches arrive for the same folder/filter/sort, keep in-flight
+// decodes for still-visible photos alive instead of thrashing worker queues.
+func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int, metadataOnlyRefresh bool) {
+	if !metadataOnlyRefresh {
+		// Move any queue-full dropped paths that remain in the new visible set
+		// into pendingWakePaths before draining queues so in-viewport cells retry.
+		for path := range a.droppedPaths {
+			if _, keep := visibleIdx[path]; keep {
+				a.pendingWakePaths[path] = struct{}{}
+			}
+			delete(a.droppedPaths, path)
 		}
-		delete(a.droppedPaths, path)
+	} else {
+		for path := range a.droppedPaths {
+			if _, keep := visibleIdx[path]; !keep {
+				delete(a.droppedPaths, path)
+			}
+		}
 	}
 	if len(a.images) == 0 {
 		return
@@ -294,23 +310,28 @@ func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
 	a.ensureImageIndex()
 	for key, entry := range a.images {
 		_, keep := visibleIdx[key.path]
-		if !keep || entry.pending {
+		if !keep {
 			if entry.cancel != nil {
 				entry.cancel()
 			}
 			a.deleteImage(key)
-			if keep && entry.pending {
-				// Re-wake reused in-viewport cells on AfterFrame so they
-				// re-enqueue after the old queue is drained (avoiding writes
-				// inside reactive reads).
-				a.pendingWakePaths[key.path] = struct{}{}
+		} else if !metadataOnlyRefresh && entry.pending {
+			if entry.cancel != nil {
+				entry.cancel()
 			}
+			a.deleteImage(key)
+			// Re-wake reused in-viewport cells on AfterFrame so they
+			// re-enqueue after the old queue is drained (avoiding writes
+			// inside reactive reads).
+			a.pendingWakePaths[key.path] = struct{}{}
 		}
 	}
-	// All queued requests belong to the previous viewport. Empty the queue
-	// now, so a full queue of canceled work cannot prevent a new frame from
-	// enqueueing images (canceled workers publish no completion frame).
-	a.drainPreviewQueues()
+	if !metadataOnlyRefresh {
+		// All queued requests belong to the previous viewport. Empty the queue
+		// now, so a full queue of canceled work cannot prevent a new frame from
+		// enqueueing images (canceled workers publish no completion frame).
+		a.drainPreviewQueues()
+	}
 }
 
 // A switch from the grid to one photo makes queued thumbnail work obsolete.
@@ -655,6 +676,11 @@ func (a *app) selectRelative(delta int) {
 	items := a.visiblePhotos()
 	if len(items) == 0 {
 		return
+	}
+	if delta > 0 {
+		a.navDir = 1
+	} else if delta < 0 {
+		a.navDir = -1
 	}
 	n := a.currentVisibleIndex(items)
 	if n < 0 {

@@ -32,18 +32,21 @@ type imageKey struct {
 	edge  int
 }
 type imageEntry struct {
-	key        imageKey
-	bitmap     *ui.Bitmap
-	err        error
-	pending    bool
-	background bool
-	full       bool
-	used       uint64
-	bytes      int64
-	cancel     context.CancelFunc
-	lruPrev    *imageEntry
-	lruNext    *imageEntry
-	inLRU      bool
+	key            imageKey
+	bitmap         *ui.Bitmap
+	thumbJPEG      []byte
+	pixelsReleased bool
+	releaseQueued  bool
+	err            error
+	pending        bool
+	background     bool
+	full           bool
+	used           uint64
+	bytes          int64
+	cancel         context.CancelFunc
+	lruPrev        *imageEntry
+	lruNext        *imageEntry
+	inLRU          bool
 }
 
 type previewJob struct {
@@ -168,6 +171,7 @@ func (a *app) clearImages() {
 	a.imagesByPath = make(map[string]map[imageKey]*imageEntry)
 	clear(a.droppedPaths)
 	clear(a.pendingWakePaths)
+	a.pendingReleaseEntries = nil
 	a.lruHead = [2]*imageEntry{}
 	a.lruTail = [2]*imageEntry{}
 	a.cacheBytes = [2]int64{}
@@ -191,6 +195,53 @@ func (a *app) wakeDroppedPaths() {
 	for _, path := range paths {
 		a.notifyImagePath(path)
 	}
+}
+
+// queuePixelRelease schedules a grid thumbnail bitmap to drop its CPU RGBA
+// pixels right after the current frame uploads its texture to the GPU.
+func (a *app) queuePixelRelease(e *imageEntry) {
+	if a.win == nil || e == nil || e.key.large || e.pixelsReleased || e.releaseQueued || e.bitmap == nil || len(e.thumbJPEG) == 0 {
+		return
+	}
+	e.releaseQueued = true
+	a.pendingReleaseEntries = append(a.pendingReleaseEntries, e)
+}
+
+// flushPendingPixelReleases runs in AfterFrame (immediately after GPU upload)
+// and swaps each shown grid thumbnail to ReleasePixelsWith backed by its tiny
+// ~15 KiB compressed JPEG bytes (~25x lower CPU RAM while keeping GPU textures hot).
+func (a *app) flushPendingPixelReleases() {
+	if len(a.pendingReleaseEntries) == 0 {
+		return
+	}
+	entries := a.pendingReleaseEntries
+	a.pendingReleaseEntries = nil
+	statsChanged := false
+	for _, e := range entries {
+		e.releaseQueued = false
+		if a.releaseThumbnailPixels(e) {
+			statsChanged = true
+		}
+	}
+	if statsChanged && a.settingsOpenSig.Peek() {
+		a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
+	}
+}
+
+func (a *app) releaseThumbnailPixels(e *imageEntry) bool {
+	if e == nil || e.pixelsReleased || e.bitmap == nil || len(e.thumbJPEG) == 0 || a.images[e.key] != e {
+		return false
+	}
+	jpg := e.thumbJPEG
+	e.bitmap.ReleasePixelsWith(func() (image.Image, error) {
+		return jpegn.Decode(bytes.NewReader(jpg), &jpegn.Options{ToRGBA: true})
+	})
+	e.pixelsReleased = true
+	newBytes := int64(len(jpg))
+	b := cacheBucket(e.key.large)
+	a.cacheBytes[b] += newBytes - e.bytes
+	e.bytes = newBytes
+	return true
 }
 
 // flushPendingWakes delivers path notifications deferred from computeVisible /
@@ -283,6 +334,9 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 			a.deleteImage(key)
 		} else {
 			a.touchImageEntry(e)
+			if !large && !e.pending && e.bitmap != nil {
+				a.queuePixelRelease(e)
+			}
 			return e.bitmap, e.err, e.pending
 		}
 	}
@@ -295,6 +349,9 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 			a.deleteImage(zeroKey)
 		} else {
 			a.touchImageEntry(e)
+			if !large && !e.pending && e.bitmap != nil {
+				a.queuePixelRelease(e)
+			}
 			return e.bitmap, e.err, e.pending
 		}
 	}
@@ -307,6 +364,9 @@ func (a *app) requestImage(p photo, large, urgent, background, full bool, reques
 	}
 	if ready != nil {
 		a.touchImageEntry(ready)
+		if !large {
+			a.queuePixelRelease(ready)
+		}
 		return ready.bitmap, ready.err, false
 	}
 	if a.onImageRequest != nil {
@@ -538,7 +598,7 @@ func (a *app) processPreviewJob(job previewJob) {
 			edge = thumbnailEdge
 		}
 	}
-	img, meta, hasMeta, err := decodePhotoWithMeta(job.ctx, job.photo, edge)
+	res, err := decodePhotoFull(job.ctx, job.photo, edge, !job.key.large)
 	if job.ctx.Err() != nil {
 		return
 	}
@@ -546,9 +606,9 @@ func (a *app) processPreviewJob(job previewJob) {
 	// tightly-packed *image.RGBA, ui.NewBitmap reuses its pixels zero-copy.
 	var bitmap *ui.Bitmap
 	var size int64
-	if err == nil {
-		bitmap = ui.NewBitmap(img)
-		b := img.Bounds()
+	if err == nil && res.img != nil {
+		bitmap = ui.NewBitmap(res.img)
+		b := res.img.Bounds()
 		size = int64(b.Dx()) * int64(b.Dy()) * 4
 	}
 	a.win.Update(func() {
@@ -566,10 +626,13 @@ func (a *app) processPreviewJob(job previewJob) {
 		}
 		bucket := cacheBucket(job.key.large)
 		a.cacheBytes[bucket] += size - job.entry.bytes
-		job.entry.bitmap, job.entry.err, job.entry.pending, job.entry.bytes = bitmap, err, false, size
+		job.entry.bitmap, job.entry.thumbJPEG, job.entry.err, job.entry.pending, job.entry.bytes = bitmap, res.thumbJPEG, err, false, size
 		a.touchImageEntry(job.entry)
-		if err == nil && hasMeta {
-			a.applyPhotoMetadata(job.photo.Path, meta)
+		if err == nil && res.hasStat {
+			a.applyPhotoStat(job.photo.Path, res.statSize, res.statMod)
+		}
+		if err == nil && res.hasMeta {
+			a.applyPhotoMetadata(job.photo.Path, res.meta)
 		}
 		a.trimImages(job.key.large, job.key)
 		if a.settingsOpenSig.Peek() {
@@ -617,15 +680,64 @@ func (a *app) trimImages(large bool, keep imageKey) {
 	}
 }
 
+type decodePhotoResult struct {
+	img       image.Image
+	meta      metadata
+	hasMeta   bool
+	thumbJPEG []byte
+	statSize  int64
+	statMod   time.Time
+	hasStat   bool
+}
+
 func decodePhoto(ctx context.Context, p photo, edge int) (image.Image, error) {
 	img, _, _, err := decodePhotoWithMeta(ctx, p, edge)
 	return img, err
 }
 
 func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, metadata, bool, error) {
+	res, err := decodePhotoFull(ctx, p, edge, false)
+	return res.img, res.meta, res.hasMeta, err
+}
+
+func isOpaqueCameraPhoto(p photo) bool {
+	return p.isRaw() || p.Ext == ".jpg" || p.Ext == ".jpeg"
+}
+
+func decodePhotoFull(ctx context.Context, p photo, edge int, wantThumbJPEG bool) (decodePhotoResult, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, metadata{}, false, err
+		return decodePhotoResult{}, err
 	}
+	var res decodePhotoResult
+	if !p.StatPending && p.Size > 0 && !p.Modified.IsZero() {
+		res.statSize, res.statMod, res.hasStat = p.Size, p.Modified, true
+	}
+
+	// Fast-path: check persistent disk thumbnail cache for opaque camera photos
+	// before opening large RAW or full-res JPEG files.
+	diskCache := currentThumbDiskCache()
+	opaqueCam := isOpaqueCameraPhoto(p)
+	diskKey := ""
+	if diskCache != nil && edge <= thumbnailEdge && opaqueCam {
+		if !res.hasStat {
+			if st, statErr := os.Stat(p.Path); statErr == nil && st.Mode().IsRegular() {
+				res.statSize, res.statMod, res.hasStat = st.Size(), st.ModTime(), true
+			}
+		}
+		if res.hasStat {
+			diskKey = thumbCacheKey(p.Path, res.statSize, res.statMod.UnixNano(), edge)
+			if cachedBytes, ok := diskCache.Get(diskKey); ok {
+				if img, decErr := jpegn.Decode(bytes.NewReader(cachedBytes), &jpegn.Options{ToRGBA: true}); decErr == nil {
+					res.img = img
+					if wantThumbJPEG {
+						res.thumbJPEG = cachedBytes
+					}
+					return res, nil
+				}
+			}
+		}
+	}
+
 	var data []byte
 	var err error
 	usedThumb := false
@@ -633,60 +745,80 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	var fastRawMeta metadata
 	hasFastRawMeta := false
 	fastRawIFD1Ori := 0
+	knownW, knownH := 0, 0
 	var thumbInfo jpegThumbnail
 	if p.isRaw() {
-		if fastData, rm, rmOK, ifd1Ori, ok := fastRawPreviewWithInfo(ctx, p.Path, p.Ext, edge); ok {
-			data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori = fastData, rm, rmOK, ifd1Ori
+		fast := fastRawPreviewResult(ctx, p.Path, p.Ext, edge)
+		if fast.hasStat {
+			res.statSize, res.statMod, res.hasStat = fast.statSize, fast.statMod, true
+		}
+		if fast.ok {
+			data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori = fast.data, fast.meta, fast.hasMeta, fast.ifd1Orientation
+			knownW, knownH = fast.knownW, fast.knownH
 		} else {
 			data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
 			if err != nil {
 				// If a single-view <=256px tiny-thumbnail fallback failed on a
 				// platform without a native RAW decoder, retry the fast index
 				// (which now has scannedFallback=true) so the thumbnail renders.
-				if fastData, rm, rmOK, ifd1Ori, ok := fastRawPreviewWithInfo(ctx, p.Path, p.Ext, edge); ok {
-					data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori, fromPlatformRaw, err = fastData, rm, rmOK, ifd1Ori, false, nil
+				if retry := fastRawPreviewResult(ctx, p.Path, p.Ext, edge); retry.ok {
+					data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori, fromPlatformRaw, err = retry.data, retry.meta, retry.hasMeta, retry.ifd1Orientation, false, nil
+					knownW, knownH = retry.knownW, retry.knownH
+					if retry.hasStat {
+						res.statSize, res.statMod, res.hasStat = retry.statSize, retry.statMod, true
+					}
 				}
 			}
 		}
 	} else if edge <= thumbnailEdge && (p.Ext == ".jpg" || p.Ext == ".jpeg") {
-		// EXIF thumbnails are already close to grid size and avoid decoding the
-		// camera's full-resolution JPEG. The complete file remains the fallback.
-		thumbInfo, err = readJPEGThumbnailWithMeta(ctx, p.Path)
-		if err == nil {
+		// Single-open 64 KiB prefix read for EXIF thumbnail; if absent, finishes
+		// reading the full JPEG on the same file descriptor without re-opening.
+		var sz int64
+		var mod time.Time
+		var hs bool
+		thumbInfo, data, usedThumb, sz, mod, hs, err = readJPEGThumbnailOrFull(ctx, p.Path, 512<<20)
+		if hs {
+			res.statSize, res.statMod, res.hasStat = sz, mod, true
+		}
+		if err == nil && usedThumb {
 			data = thumbInfo.data
-			usedThumb = true
-		} else {
-			data, err = readEncoded(p.Path, 512<<20)
 		}
 	} else {
 		// A single encoded file is read only when it is needed. Bound it so an
 		// invalid multi-gigabyte file cannot exhaust the process before decoding.
-		data, err = readEncoded(p.Path, 512<<20)
+		var sz int64
+		var mod time.Time
+		var hs bool
+		data, sz, mod, hs, err = readEncodedWithStat(p.Path, 512<<20)
+		if hs {
+			res.statSize, res.statMod, res.hasStat = sz, mod, true
+		}
 	}
 	if err != nil {
-		return nil, metadata{}, false, err
+		return decodePhotoResult{}, err
 	}
-	jpegLike := p.isRaw() || p.Ext == ".jpg" || p.Ext == ".jpeg"
+	jpegLike := opaqueCam
 	if !jpegLike {
 		cfg, _, decodeErr := image.DecodeConfig(bytes.NewReader(data))
 		if decodeErr != nil {
-			return nil, metadata{}, false, decodeErr
+			return decodePhotoResult{}, decodeErr
 		}
 		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 120_000_000 {
-			return nil, metadata{}, false, errors.New("图片尺寸超过当前版本的读取范围")
+			return decodePhotoResult{}, errors.New("图片尺寸超过当前版本的读取范围")
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, metadata{}, false, err
+		return decodePhotoResult{}, err
 	}
 	var img image.Image
+	decodedScaleDenom := 1
 	if jpegLike {
-		img, err = decodeJPEGAtSize(data, edge, edge <= thumbnailEdge)
+		img, decodedScaleDenom, err = decodeJPEGAtSizeWithDims(data, knownW, knownH, edge, edge <= thumbnailEdge)
 	} else {
 		img, _, err = image.Decode(bytes.NewReader(data))
 	}
 	if err != nil {
-		return nil, metadata{}, false, err
+		return decodePhotoResult{}, err
 	}
 	var meta metadata
 	hasMeta := false
@@ -748,8 +880,15 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	}
 	// Fuse downscale + orient into a single pass for *image.RGBA so we never
 	// allocate or traverse an intermediate full-size RGBA buffer.
-	if max(b.Dx(), b.Dy()) > edge {
-		scale := float64(edge) / float64(max(b.Dx(), b.Dy()))
+	// On desktop single-view, if an image is already upright (orientation <= 1)
+	// and within 1.5x of target edge (<= 4096px), skip the redundant CPU resize
+	// and let the GPU filter / MyGo Bitmap mipmaps scale it cleanly for free.
+	maxDim := max(b.Dx(), b.Dy())
+	upright := orientation < 2 || orientation > 8
+	skipCPUDownscale := !isAndroid && edge > thumbnailEdge && upright && maxDim <= (edge*3)/2 && maxDim <= 4096
+	resizedOrRotated := false
+	if maxDim > edge && !skipCPUDownscale {
+		scale := float64(edge) / float64(maxDim)
 		dstW := max(1, int(float64(b.Dx())*scale))
 		dstH := max(1, int(float64(b.Dy())*scale))
 		if rgba, ok := img.(*image.RGBA); ok {
@@ -757,10 +896,44 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 		} else {
 			img = orientImage(downscaleImage(img, dstW, dstH), orientation)
 		}
-	} else {
+		resizedOrRotated = true
+	} else if !upright {
 		img = orientImage(img, orientation)
+		resizedOrRotated = true
 	}
-	return img, meta, hasMeta, nil
+
+	res.img = img
+	res.meta = meta
+	res.hasMeta = hasMeta
+
+	// Produce compact (~15 KiB) upright JPEG bytes for opaque grid thumbnails:
+	// feeds both ReleasePixelsWith (25x lower CPU RAM) and the persistent disk
+	// thumbnail cache without a second encode.
+	if edge <= thumbnailEdge && opaqueCam && (wantThumbJPEG || diskCache != nil) {
+		var thumbBytes []byte
+		if !resizedOrRotated && decodedScaleDenom == 1 && len(data) >= 16 && len(data) <= 64<<10 && data[0] == 0xff && data[1] == 0xd8 {
+			thumbBytes = data
+		} else {
+			var enc bytes.Buffer
+			enc.Grow(24 << 10)
+			if jpegn.Encode(&enc, img, &jpegn.EncodeOptions{Quality: 82}) == nil && enc.Len() >= 16 {
+				thumbBytes = enc.Bytes()
+			}
+		}
+		if len(thumbBytes) >= 16 {
+			if wantThumbJPEG {
+				res.thumbJPEG = thumbBytes
+			}
+			if diskCache != nil && res.hasStat {
+				if diskKey == "" {
+					diskKey = thumbCacheKey(p.Path, res.statSize, res.statMod.UnixNano(), edge)
+				}
+				diskCache.PutAsync(diskKey, thumbBytes)
+			}
+		}
+	}
+
+	return res, nil
 }
 
 // resolveEmbeddedOrientation decides how to rotate an embedded JPEG (an EXIF
@@ -806,16 +979,25 @@ func resolveEmbeddedOrientation(imgW, imgH, previewOri, ifd1Ori, parentOri, pare
 }
 
 func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
-	w, h, ok := jpegDimensions(data)
-	if !ok {
-		cfg, err := jpegn.DecodeConfig(bytes.NewReader(data))
-		if err != nil {
-			return nil, err
+	img, _, err := decodeJPEGAtSizeWithDims(data, 0, 0, edge, fast)
+	return img, err
+}
+
+func decodeJPEGAtSizeWithDims(data []byte, knownW, knownH, edge int, fast bool) (image.Image, int, error) {
+	w, h := knownW, knownH
+	if w <= 0 || h <= 0 {
+		var ok bool
+		w, h, ok = jpegDimensions(data)
+		if !ok {
+			cfg, err := jpegn.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				return nil, 1, err
+			}
+			w, h = cfg.Width, cfg.Height
 		}
-		w, h = cfg.Width, cfg.Height
 	}
 	if w <= 0 || h <= 0 || int64(w)*int64(h) > 120_000_000 {
-		return nil, errors.New("图片尺寸超过当前版本的读取范围")
+		return nil, 1, errors.New("图片尺寸超过当前版本的读取范围")
 	}
 	denom := 1
 	maxDimension := max(w, h)
@@ -829,43 +1011,52 @@ func decodeJPEGAtSize(data []byte, edge int, fast bool) (image.Image, error) {
 	}
 	decodedMax := maxDimension / denom
 	method := jpegn.CatmullRom
-	// When fast thumbnail decoding or any subsequent downscale will average
-	// pixels anyway, NearestNeighbor chroma avoids allocating two huge
-	// temporary chroma planes inside jpegn (~27% of decode RAM).
-	if fast || decodedMax > edge {
+	// When fast thumbnail decoding or a CPU downscale pass will average pixels
+	// anyway, NearestNeighbor chroma avoids allocating two huge temporary
+	// chroma planes inside jpegn (~27% of decode RAM). Keep CatmullRom when
+	// desktop single-view skips CPU downscale and displays decodedMax directly.
+	maySkipDownscale := !isAndroid && edge > thumbnailEdge && decodedMax <= (edge*3)/2 && decodedMax <= 4096
+	if fast || (decodedMax > edge && !maySkipDownscale) {
 		method = jpegn.NearestNeighbor
 	}
 	// ToRGBA activates jpegn's NEON/AVX2 SIMD YCbCr->RGBA conversion and lets
 	// ui.NewBitmap adopt the resulting *image.RGBA zero-copy.
-	return jpegn.Decode(bytes.NewReader(data), &jpegn.Options{
+	img, err := jpegn.Decode(bytes.NewReader(data), &jpegn.Options{
 		ToRGBA:         true,
 		ScaleDenom:     denom,
 		UpsampleMethod: method,
 	})
+	return img, denom, err
 }
 
 func readEncoded(path string, limit int64) ([]byte, error) {
+	data, _, _, _, err := readEncodedWithStat(path, limit)
+	return data, err
+}
+
+func readEncodedWithStat(path string, limit int64) ([]byte, int64, time.Time, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, time.Time{}, false, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, 0, time.Time{}, false, err
 	}
 	if st.Size() > limit {
-		return nil, fmt.Errorf("文件超过 %.0f MB", float64(limit)/(1<<20))
+		return nil, 0, time.Time{}, false, fmt.Errorf("文件超过 %.0f MB", float64(limit)/(1<<20))
 	}
 	if st.Mode().IsRegular() && st.Size() > 0 {
 		buf := make([]byte, st.Size())
 		n, readErr := io.ReadFull(f, buf)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return nil, readErr
+			return nil, st.Size(), st.ModTime(), true, readErr
 		}
-		return buf[:n], nil
+		return buf[:n], st.Size(), st.ModTime(), true, nil
 	}
-	return readLimited(f, limit)
+	b, rerr := readLimited(f, limit)
+	return b, st.Size(), st.ModTime(), st.Mode().IsRegular(), rerr
 }
 
 func parallelTileWorkers(pixels int) int {

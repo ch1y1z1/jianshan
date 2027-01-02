@@ -124,7 +124,7 @@ func (a *app) notifyViewport() {
 		a.viewportRevSig.Set(a.viewportRevSig.Peek() + 1)
 	}
 	if p, ok := a.selectedPhoto(); ok && ready && v.isZoomed() {
-		base := imageEdgeBucket(int(max(v.viewport.W, v.viewport.H) * 2))
+		base := imageEdgeBucket(int(max(v.viewport.W, v.viewport.H) * a.effectiveDisplayScale()))
 		edge := a.zoomedPreviewEdge(p, min(base, platformMaxPreviewEdge()))
 		cur := a.zoomEdgeSig.Peek()
 		if cur.path != p.Path || edge > cur.edge {

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -127,16 +128,30 @@ func scanFolderContext(ctx context.Context, dir string) ([]photo, error) {
 		if !ok {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		typ := entry.Type()
+		if typ != 0 && !typ.IsRegular() {
 			continue
 		}
+		var size int64
+		var mod time.Time
+		statPending := true
+		if typ == 0 {
+			// Rare filesystems without d_type require lstat to verify regular files.
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			size = info.Size()
+			mod = info.ModTime()
+			statPending = false
+		}
 		photos = append(photos, photo{
-			Path:     prefix + name,
-			Name:     name,
-			Ext:      ext,
-			Size:     info.Size(),
-			Modified: info.ModTime(),
+			Path:        prefix + name,
+			Name:        name,
+			Ext:         ext,
+			Size:        size,
+			Modified:    mod,
+			StatPending: statPending,
 		})
 	}
 	return photos, nil
@@ -165,19 +180,31 @@ func readHeader(path string) ([]byte, error) {
 }
 
 func readPhotoMetadata(path, ext string) (metadata, error) {
+	m, _, _, _, err := readPhotoMetadataWithStat(path, ext)
+	return m, err
+}
+
+// readPhotoMetadataWithStat extracts EXIF metadata and also returns file size
+// and mtime from the same open handle. For RAW files, it warms globalRawIndex
+// in the same pass so later grid/single preview loads jump directly via ReadAt.
+func readPhotoMetadataWithStat(path, ext string) (metadata, int64, time.Time, bool, error) {
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(path))
 	}
 	if rawExtensions[ext] {
-		if st, statErr := os.Stat(path); statErr == nil && st.Mode().IsRegular() {
-			if cached, ok := cachedRawMetadata(path, st.Size(), st.ModTime().UnixNano()); ok {
-				return cached, nil
-			}
+		if idx, sz, mod, hasStat, err := getOrBuildRawFileIndex(context.Background(), path, ext); err == nil && idx != nil && idx.hasMeta {
+			return idx.meta, sz, mod, hasStat, nil
 		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return metadata{}, err
+		return metadata{}, 0, time.Time{}, false, err
+	}
+	var stSize int64
+	var stMod time.Time
+	hasStat := false
+	if st, statErr := f.Stat(); statErr == nil && st.Mode().IsRegular() {
+		stSize, stMod, hasStat = st.Size(), st.ModTime(), true
 	}
 	limit := headerReadLimit(ext)
 	var pool *sync.Pool
@@ -192,14 +219,14 @@ func readPhotoMetadata(path, ext string) (metadata, error) {
 	n, readErr := io.ReadFull(f, buf)
 	f.Close()
 	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		return metadata{}, readErr
+		return metadata{}, stSize, stMod, hasStat, readErr
 	}
 	prefix := buf[:n]
 	m := metadataFromBytes(prefix, ext)
 	if m.Orientation == 0 {
 		m = readSeekedMetadata(path, ext, prefix, m)
 	}
-	return m, nil
+	return m, stSize, stMod, hasStat, nil
 }
 
 func metadataFromBytes(data []byte, ext string) metadata {

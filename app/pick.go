@@ -7,9 +7,32 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 const pickedExportDirName = "jianshan-picked"
+
+func (a *app) cullPathSignal(path string) *ui.Signal[uint64] {
+	if sig, ok := a.cullPathSigs[path]; ok {
+		return sig
+	}
+	sig := ui.NewSignal(uint64(0))
+	a.cullPathSigs[path] = sig
+	return sig
+}
+
+func (a *app) notifyCullPath(path string) {
+	if sig, ok := a.cullPathSigs[path]; ok {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
+func (a *app) notifyAllCullPaths() {
+	for _, sig := range a.cullPathSigs {
+		sig.Set(sig.Peek() + 1)
+	}
+}
 
 func (a *app) initCullStore(dir string) {
 	a.cullStore = newCullStore(dir)
@@ -56,11 +79,12 @@ func (a *app) ratedAtLeastCount(minStars uint8) int {
 	if minStars == 0 {
 		return len(a.photos)
 	}
+	if minStars > 5 {
+		return 0
+	}
 	n := 0
-	for _, r := range a.ratings {
-		if r >= minStars {
-			n++
-		}
+	for s := minStars; s <= 5; s++ {
+		n += a.ratingCounts[s]
 	}
 	return n
 }
@@ -69,20 +93,28 @@ func (a *app) hasAnyCullMarks() bool {
 	return len(a.picked) > 0 || len(a.rejected) > 0 || len(a.ratings) > 0
 }
 
+// snapshotFolderCull walks only the marked maps (O(marked) instead of O(total
+// photos)) so rapid culling keystrokes stay constant-time even in 5,000+ photo
+// folders.
 func (a *app) snapshotFolderCull() map[string]photoCull {
 	if !a.hasAnyCullMarks() {
 		return nil
 	}
 	now := time.Now().Unix()
 	out := make(map[string]photoCull, max(len(a.picked)+len(a.rejected), len(a.ratings)))
-	for _, p := range a.photos {
-		c := photoCull{
-			Flag:   a.photoFlag(p.Path),
-			Rating: a.ratings[p.Path],
+	for path := range a.picked {
+		out[filepath.Base(path)] = photoCull{Flag: flagPicked, Rating: a.ratings[path], Updated: now}
+	}
+	for path := range a.rejected {
+		out[filepath.Base(path)] = photoCull{Flag: flagRejected, Rating: a.ratings[path], Updated: now}
+	}
+	for path, rating := range a.ratings {
+		if rating == 0 {
+			continue
 		}
-		if !c.isZero() {
-			c.Updated = now
-			out[p.Name] = c
+		name := filepath.Base(path)
+		if _, exists := out[name]; !exists {
+			out[name] = photoCull{Rating: rating, Updated: now}
 		}
 	}
 	return out
@@ -99,6 +131,7 @@ func (a *app) applyLoadedCull(loaded map[string]photoCull) {
 	clear(a.picked)
 	clear(a.rejected)
 	clear(a.ratings)
+	a.ratingCounts = [6]int{}
 	if len(loaded) == 0 {
 		return
 	}
@@ -115,6 +148,7 @@ func (a *app) applyLoadedCull(loaded map[string]photoCull) {
 		}
 		if mark.Rating >= 1 && mark.Rating <= 5 {
 			a.ratings[p.Path] = mark.Rating
+			a.ratingCounts[mark.Rating]++
 		}
 	}
 }
@@ -134,6 +168,7 @@ func (a *app) setPhotoFlag(path string, flag cullFlag) {
 		delete(a.picked, path)
 		delete(a.rejected, path)
 	}
+	a.notifyCullPath(path)
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
 	if len(a.picked) == 0 && a.onlyPickedSig.Peek() {
 		a.onlyPickedSig.Set(false)
@@ -173,11 +208,20 @@ func (a *app) setPhotoRating(path string, rating uint8) {
 	if rating > 5 {
 		rating = 5
 	}
+	old := a.ratings[path]
+	if old == rating {
+		return
+	}
+	if old >= 1 && old <= 5 && a.ratingCounts[old] > 0 {
+		a.ratingCounts[old]--
+	}
 	if rating == 0 {
 		delete(a.ratings, path)
 	} else {
 		a.ratings[path] = rating
+		a.ratingCounts[rating]++
 	}
+	a.notifyCullPath(path)
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
 	a.persistFolderCull()
 }
@@ -324,13 +368,49 @@ func (a *app) clearPicks() {
 	clear(a.picked)
 	clear(a.rejected)
 	clear(a.ratings)
+	a.ratingCounts = [6]int{}
 	a.onlyPickedSig.Set(false)
 	a.onlyRejectedSig.Set(false)
 	a.minRatingSig.Set(0)
 	a.hideRejectedSig.Set(false)
+	a.notifyAllCullPaths()
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
 	a.persistFolderCull()
 	a.flushCullStore()
+}
+
+// batchDragSummary returns the target count and button label with zero slice
+// allocations (O(1) when no non-cull filter is active), leaving full path
+// slice construction to batchDragPaths only when a drag or export actually starts.
+func (a *app) batchDragSummary() (int, string) {
+	cullFiltered := a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || a.minRatingSig.Peek() > 0
+	if cullFiltered {
+		n := len(a.visiblePhotos())
+		if n == 0 {
+			return 0, ""
+		}
+		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 {
+			return n, fmt.Sprintf("拖出已选 (%d)", n)
+		}
+		return n, fmt.Sprintf("拖出筛选 (%d)", n)
+	}
+	if len(a.picked) == 0 {
+		return 0, ""
+	}
+	if !a.currentFilter().active() {
+		n := len(a.picked)
+		return n, fmt.Sprintf("拖出已选 (%d)", n)
+	}
+	n := 0
+	for _, p := range a.visiblePhotos() {
+		if a.picked[p.Path] {
+			n++
+		}
+	}
+	if n == 0 {
+		n = len(a.picked)
+	}
+	return n, fmt.Sprintf("拖出已选 (%d)", n)
 }
 
 // batchDragPaths returns the file paths for the top-bar quick drag-out pill:

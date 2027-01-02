@@ -118,6 +118,9 @@ func (a *app) clearImageCache() {
 	a.clearImages()
 	a.drainPreviewQueues()
 	globalRawIndex.clear()
+	if c := currentThumbDiskCache(); c != nil {
+		c.Clear()
+	}
 	a.zoomEdgeSig.Set(zoomEdgeState{})
 	a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
@@ -170,21 +173,66 @@ func (a *app) saveUISettings() {
 		ThemeMode:     &theme,
 		AutoAdvance:   a.autoAdvanceSig.Peek(),
 	}, "", "  ")
-	if err == nil {
-		err = os.MkdirAll(filepath.Dir(a.uiSettingsPath), 0o755)
-	}
-	// Replace the file only after writing succeeds, preserving the last saved state.
-	tmp := a.uiSettingsPath + ".tmp"
-	defer os.Remove(tmp)
-	if err == nil {
-		err = os.WriteFile(tmp, data, 0o600)
-	}
-	if err == nil {
-		err = os.Rename(tmp, a.uiSettingsPath)
-	}
 	if err != nil {
 		log.Printf("无法保存界面设置：%v", err)
+		return
 	}
+	a.settingsMu.Lock()
+	a.settingsSeq++
+	a.settingsPending = data
+	a.settingsMu.Unlock()
+	// Run synchronously in headless tests (win == nil); run off the UI thread
+	// in real windows so toggling settings or switching folders never stalls UI.
+	if a.win == nil {
+		a.flushUISettings()
+		return
+	}
+	go a.flushUISettings()
+}
+
+func (a *app) flushUISettings() {
+	path := a.uiSettingsPath
+	if path == "" {
+		return
+	}
+	a.settingsWriteMu.Lock()
+	defer a.settingsWriteMu.Unlock()
+
+	a.settingsMu.Lock()
+	data := a.settingsPending
+	seq := a.settingsSeq
+	a.settingsPending = nil
+	a.settingsMu.Unlock()
+	if len(data) == 0 || seq <= a.settingsLastSeq {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Printf("无法保存界面设置：%v", err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".ui-settings-*.tmp")
+	if err != nil {
+		log.Printf("无法保存界面设置：%v", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		log.Printf("无法保存界面设置：%v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("无法保存界面设置：%v", err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		log.Printf("无法保存界面设置：%v", err)
+		return
+	}
+	a.settingsLastSeq = seq
 }
 
 func (a *app) toggleInfo() {
