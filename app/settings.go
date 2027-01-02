@@ -14,6 +14,7 @@ type uiSettings struct {
 	LastDir       string `json:"lastDir,omitempty"`
 	CacheBudgetMB int    `json:"cacheBudgetMB,omitempty"`
 	ThemeMode     *int   `json:"themeMode,omitempty"`
+	AutoAdvance   bool   `json:"autoAdvance,omitempty"`
 }
 
 func normalizeCacheBudgetMB(mb int) int {
@@ -95,6 +96,11 @@ func (a *app) setThemeMode(mode int) {
 	a.saveUISettings()
 }
 
+func (a *app) toggleAutoAdvance() {
+	a.autoAdvanceSig.Set(!a.autoAdvanceSig.Peek())
+	a.saveUISettings()
+}
+
 func (a *app) openSettings() {
 	a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 	a.settingsOpenSig.Set(true)
@@ -133,6 +139,7 @@ func (a *app) loadUISettings(path string) {
 		ToolsOpen:     a.toolsOpenSig.Peek(),
 		LastDir:       a.lastDir,
 		CacheBudgetMB: a.cacheBudgetMBSig.Peek(),
+		AutoAdvance:   a.autoAdvanceSig.Peek(),
 	}
 	if err := json.Unmarshal(data, &settings); err != nil {
 		log.Printf("无法解析界面设置：%v", err)
@@ -147,6 +154,7 @@ func (a *app) loadUISettings(path string) {
 	if settings.ThemeMode != nil && *settings.ThemeMode >= 0 && *settings.ThemeMode <= 2 {
 		a.themeModeSig.Set(*settings.ThemeMode)
 	}
+	a.autoAdvanceSig.Set(settings.AutoAdvance)
 }
 
 func (a *app) saveUISettings() {
@@ -160,6 +168,7 @@ func (a *app) saveUISettings() {
 		LastDir:       a.lastDir,
 		CacheBudgetMB: normalizeCacheBudgetMB(a.cacheBudgetMBSig.Peek()),
 		ThemeMode:     &theme,
+		AutoAdvance:   a.autoAdvanceSig.Peek(),
 	}, "", "  ")
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(a.uiSettingsPath), 0o755)

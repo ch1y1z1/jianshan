@@ -38,6 +38,7 @@ func main() {
 		platformCleanupShareCache()
 		if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
 			a.loadUISettings(filepath.Join(dir, "ui-settings.json"))
+			a.initCullStore(filepath.Join(dir, "culling"))
 		} else {
 			log.Printf("无法获取界面设置目录：%v", err)
 		}
@@ -56,6 +57,7 @@ func main() {
 		})
 		a.startWorkers()
 		a.win.OnClosed(func() {
+			a.flushCullStore()
 			a.cancel()
 			close(a.jobs)
 			close(a.urgentJobs)

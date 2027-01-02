@@ -45,6 +45,10 @@ type app struct {
 	filterOnlyRawSig     *ui.Signal[bool]
 	filterHasISOSig      *ui.Signal[bool]
 	onlyPickedSig        *ui.Signal[bool]
+	onlyRejectedSig      *ui.Signal[bool]
+	hideRejectedSig      *ui.Signal[bool]
+	minRatingSig         *ui.Signal[int]
+	autoAdvanceSig       *ui.Signal[bool]
 	isoMinTextSig        *ui.Signal[string]
 	isoMaxTextSig        *ui.Signal[string]
 	sortSig              *ui.Signal[sortMode]
@@ -69,8 +73,11 @@ type app struct {
 	browseLoadingSig     *ui.Signal[bool]
 	browseErrSig         *ui.Signal[string]
 
-	// Picked photo paths for culling / export / share.
-	picked map[string]bool
+	// Picked, rejected, and 1-5 star ratings for culling / export / share.
+	picked    map[string]bool
+	rejected  map[string]bool
+	ratings   map[string]uint8
+	cullStore *cullStore
 
 	// Lazy EXIF metadata tracking (owned by the UI thread).
 	metaPending       map[string]bool
@@ -130,6 +137,10 @@ func newApp() *app {
 		filterOnlyRawSig:     ui.NewSignal(false),
 		filterHasISOSig:      ui.NewSignal(false),
 		onlyPickedSig:        ui.NewSignal(false),
+		onlyRejectedSig:      ui.NewSignal(false),
+		hideRejectedSig:      ui.NewSignal(false),
+		minRatingSig:         ui.NewSignal(0),
+		autoAdvanceSig:       ui.NewSignal(false),
 		isoMinTextSig:        ui.NewSignal(""),
 		isoMaxTextSig:        ui.NewSignal(""),
 		sortSig:              ui.NewSignal(sortName),
@@ -154,6 +165,8 @@ func newApp() *app {
 		browseLoadingSig:     ui.NewSignal(false),
 		browseErrSig:         ui.NewSignal(""),
 		picked:               make(map[string]bool),
+		rejected:             make(map[string]bool),
+		ratings:              make(map[string]uint8),
 		metaPending:          make(map[string]bool),
 		ctx:                  ctx,
 		cancel:               cancel,
@@ -182,6 +195,17 @@ func (a *app) onAppActivate() {
 }
 
 func (a *app) setPhotos(dir string, photos []photo, selectedPath string) {
+	var loadedCull map[string]photoCull
+	if a.cullStore != nil {
+		a.cullStore.Flush()
+		if dir != "" {
+			loadedCull = a.cullStore.Load(dir)
+		}
+	}
+	a.setPhotosWithCull(dir, photos, selectedPath, loadedCull)
+}
+
+func (a *app) setPhotosWithCull(dir string, photos []photo, selectedPath string, loadedCull map[string]photoCull) {
 	a.dir = dir
 	if dir != "" {
 		a.lastDir = dir
@@ -189,8 +213,11 @@ func (a *app) setPhotos(dir string, photos []photo, selectedPath string) {
 	}
 	a.photos = photos
 	clear(a.picked)
+	clear(a.rejected)
+	clear(a.ratings)
 	clear(a.metaPending)
 	a.folderMetaStarted = false
+	a.applyLoadedCull(loadedCull)
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
 	a.metaRevSig.Set(a.metaRevSig.Peek() + 1)
 	a.dirSig.Set(dir)
@@ -383,15 +410,23 @@ func (a *app) loadFolderAsync(path string) {
 	a.viewer.path = ""
 	a.loadingSig.Set(true)
 	a.statusSig.Set("")
+	store := a.cullStore
 	go func() {
+		if store != nil {
+			store.Flush()
+		}
 		dir, selectedPath := path, ""
 		st, err := os.Stat(path)
 		if err == nil && !st.IsDir() {
 			dir, selectedPath = filepath.Dir(path), path
 		}
 		var photos []photo
+		var loadedCull map[string]photoCull
 		if err == nil {
 			photos, err = scanFolderContext(ctx, dir)
+			if err == nil && store != nil {
+				loadedCull = store.Load(dir)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -405,7 +440,7 @@ func (a *app) loadFolderAsync(path string) {
 				a.setStatus(fmt.Sprintf("无法打开文件夹：%v", err), true)
 				return
 			}
-			a.setPhotos(dir, photos, selectedPath)
+			a.setPhotosWithCull(dir, photos, selectedPath, loadedCull)
 			a.modeSig.Set(viewSingle)
 			win.SetTitle("见山 · " + a.updateFolderLabel())
 		})
@@ -459,6 +494,9 @@ func (a *app) resetFilters() {
 	a.filterOnlyRawSig.Set(false)
 	a.filterHasISOSig.Set(false)
 	a.onlyPickedSig.Set(false)
+	a.onlyRejectedSig.Set(false)
+	a.hideRejectedSig.Set(false)
+	a.minRatingSig.Set(0)
 	a.isoMinTextSig.Set("")
 	a.isoMaxTextSig.Set("")
 	a.filterOpenSig.Set(false)

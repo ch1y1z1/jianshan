@@ -70,7 +70,26 @@ func (a *app) view() {
 		}
 		ui.Shortcut(0, ui.KeyG, a.toggleGrid)
 		ui.Shortcut(0, ui.KeyI, a.toggleInfo)
-		ui.Shortcut(0, ui.KeyP, a.togglePickCurrent)
+		ui.Shortcut(0, ui.KeyP, func() { a.togglePickCurrentAdvance(false) })
+		ui.Shortcut(ui.Shift, ui.KeyP, func() { a.togglePickCurrentAdvance(true) })
+		ui.Shortcut(0, ui.KeyX, func() { a.toggleRejectCurrentAdvance(false) })
+		ui.Shortcut(ui.Shift, ui.KeyX, func() { a.toggleRejectCurrentAdvance(true) })
+		ui.Shortcut(0, ui.KeyU, func() { a.clearFlagCurrentAdvance(false) })
+		ui.Shortcut(ui.Shift, ui.KeyU, func() { a.clearFlagCurrentAdvance(true) })
+		ui.Shortcut(0, ui.KeyA, a.toggleAutoAdvance)
+		for i, k := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5} {
+			rating := uint8(i + 1)
+			ui.Shortcut(0, k, func() { a.rateCurrentAdvance(rating, false) })
+			ui.Shortcut(ui.Shift, k, func() { a.rateCurrentAdvance(rating, true) })
+		}
+		ui.Shortcut(0, ui.Key0, func() {
+			if a.modeSig.Peek() == viewSingle && a.viewer.isZoomed() && a.photoRating(a.selectedPath()) == 0 {
+				a.viewer.reset()
+				a.notifyViewport()
+				return
+			}
+			a.rateCurrentAdvance(0, false)
+		})
 		ui.Shortcut(0, ui.KeyLeft, func() {
 			if a.modeSig.Peek() == viewSingle && !a.folderBrowserOpenSig.Peek() {
 				a.selectRelative(-1)
@@ -116,8 +135,8 @@ func (a *app) view() {
 				ui.Shortcut(mods, ui.KeyEqual, func() { a.viewer.zoomCenter(1.25); a.notifyViewport() })
 				ui.Shortcut(mods|ui.Shift, ui.KeyEqual, func() { a.viewer.zoomCenter(1.25); a.notifyViewport() })
 				ui.Shortcut(mods, ui.KeyMinus, func() { a.viewer.zoomCenter(.8); a.notifyViewport() })
-				ui.Shortcut(mods, ui.Key0, func() { a.viewer.reset(); a.notifyViewport() })
 			}
+			ui.Shortcut(ui.Cmd, ui.Key0, func() { a.viewer.reset(); a.notifyViewport() })
 		})
 
 		a.compactToolbar(c)
@@ -325,7 +344,11 @@ func (a *app) compactToolbar(c *ui.Context) {
 			ui.Spinner().Style(s.Width(14), s.Height(14)).Label("读取文件夹")
 		})
 		ui.Spacer()
-		ui.Show(func() bool { return a.dirSig.Get() != "" }, func() {
+		a.cullFilterCapsule()
+		ui.Show(func() bool {
+			_ = a.photosRevSig.Get()
+			return len(a.photos) > 0
+		}, func() {
 			ui.Text(func() string {
 				items := a.visiblePhotosTracked()
 				if a.modeSig.Get() == viewSingle && len(items) > 0 {
@@ -335,23 +358,9 @@ func (a *app) compactToolbar(c *ui.Context) {
 			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Margin(0, 4, 0, 0))
 		})
 		ui.Show(func() bool {
-			_ = a.pickedRevSig.Get()
-			return a.pickedCount() > 0
+			f := a.trackFilter()
+			return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw
 		}, func() {
-			ui.Button(func() string {
-				_ = a.pickedRevSig.Get()
-				if a.onlyPickedSig.Get() {
-					return fmt.Sprintf("仅已选 %d", a.pickedCount())
-				}
-				return fmt.Sprintf("已选 %d", a.pickedCount())
-			}).Style(
-				s.FontSize(11),
-				s.TextColor(s.Palette.Accent),
-			).OnClick(func() {
-				a.onlyPickedSig.Set(!a.onlyPickedSig.Peek())
-			})
-		})
-		ui.Show(func() bool { return a.trackFilter().active() }, func() {
 			ui.Button("筛选中").Style(s.FontSize(11), s.TextColor(s.Palette.Accent)).OnClick(func() {
 				a.setToolsOpen(true)
 				a.filterOpenSig.Set(true)
@@ -416,10 +425,10 @@ func (a *app) toolsBar() {
 			})
 			ui.Show(func() bool {
 				_ = a.pickedRevSig.Get()
-				return a.pickedCount() > 0
+				return a.hasAnyCullMarks()
 			}, func() {
 				ui.Button("导出已选").Disabled(a.exportingSig).OnClick(a.exportPickedAsync)
-				ui.Button("清空已选").OnClick(a.clearPicks)
+				ui.Button("清空标记").OnClick(a.clearPicks)
 			})
 			ui.Spacer()
 			if a.checkForUpdates != nil {
@@ -468,6 +477,7 @@ func (a *app) filterPanel() {
 			ui.SearchField(a.filterQuerySig).Placeholder("搜索文件名").Label("搜索文件名").Style(s.Width(200))
 			ui.Checkbox(a.filterOnlyRawSig, "仅 RAW")
 			ui.Checkbox(a.onlyPickedSig, "仅已选")
+			ui.Checkbox(a.hideRejectedSig, "隐藏已排除")
 			ui.Checkbox(a.filterHasISOSig, "ISO 范围")
 			ui.TextInput(a.isoMinTextSig).Label("最小 ISO").Placeholder("最小").Disabled(func() bool { return !a.filterHasISOSig.Get() }).Style(s.Width(70))
 			ui.Text("—").Style(s.TextColor(s.Palette.TextMuted))
@@ -633,6 +643,63 @@ func (a *app) imageStage(c *ui.Context) {
 				})
 			})
 
+			// Subtle non-blocking top-left HUD showing active flag & star rating.
+			ui.Row().Style(
+				s.Position(s.Absolute),
+				s.Top(12),
+				s.Left(14),
+				s.Gap(6),
+				s.Align(s.Center),
+			).PassThrough(func() bool { return true }).Children(func() {
+				ui.Show(func() bool {
+					_ = a.pickedRevSig.Get()
+					return a.isPicked(a.selectedPathSig.Get())
+				}, func() {
+					ui.Row().Style(
+						s.Padding(3, 8),
+						s.Radius(12),
+						s.Gap(4),
+						s.Align(s.Center),
+						s.Background(s.Palette.Accent.Alpha(.9)),
+					).Children(func() {
+						ui.Icon(iconPick).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.AccentText))
+						ui.Text("已选").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+					})
+				})
+				ui.Show(func() bool {
+					_ = a.pickedRevSig.Get()
+					return a.isRejected(a.selectedPathSig.Get())
+				}, func() {
+					ui.Row().Style(
+						s.Padding(3, 8),
+						s.Radius(12),
+						s.Gap(4),
+						s.Align(s.Center),
+						s.Background(s.Hex("#d97a7a").Alpha(.88)),
+					).Children(func() {
+						ui.Icon(iconReject).Style(s.Width(11), s.Height(11), s.TextColor(s.Hex("#240c0c")))
+						ui.Text("已排除").Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Hex("#240c0c")))
+					})
+				})
+				ui.Show(func() bool {
+					_ = a.pickedRevSig.Get()
+					return a.photoRating(a.selectedPathSig.Get()) > 0
+				}, func() {
+					ui.Box().Style(
+						s.Padding(3, 8),
+						s.Radius(12),
+						s.Background(s.Hex("#141618").Alpha(.82)),
+						s.BorderWidth(1),
+						s.BorderColor(s.Hex("#d7be82").Alpha(.35)),
+					).Children(func() {
+						ui.Text(func() string {
+							_ = a.pickedRevSig.Get()
+							return strings.Repeat("★", int(a.photoRating(a.selectedPathSig.Get())))
+						}).Style(s.FontSize(11), s.TextColor(s.Hex("#d7be82")))
+					})
+				})
+			})
+
 			// Desktop hover edge navigation (disabled on Android touchscreens where
 			// horizontal swipes and bottom buttons navigate without hover overlays).
 			if !isAndroid {
@@ -674,11 +741,8 @@ func (a *app) imageStage(c *ui.Context) {
 				return ""
 			}).Style(s.FontSize(11), s.TextColor(s.Hex("#a0aaa3")), s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
 
-			// Pick / star button for culling photos on both Pad and Desktop.
-			iconButton("选中照片", iconPick, func() bool {
-				_ = a.pickedRevSig.Get()
-				return a.isPicked(a.selectedPathSig.Get())
-			}).Tooltip("标记为已选 (P)").OnClick(a.togglePickCurrent)
+			// Unified Scheme 2 culling capsule: [✕ 排除 | ✓ 留用 | ☆☆☆☆☆] + 自动下一张.
+			a.singleCullControls()
 
 			if isAndroid {
 				iconButton("分享照片", iconShare, nil).Tooltip("分享当前或已选照片").OnClick(a.shareTargetPhotos)
@@ -687,14 +751,13 @@ func (a *app) imageStage(c *ui.Context) {
 					Disabled(a.exportingSig).
 					OnClick(a.exportPickedAsync)
 			} else {
-				ui.Dynamic(func() {
-					p, ok := a.selectedPhotoTracked()
-					if !ok {
-						return
+				ui.Button("拖出单图").Style(s.FontSize(11)).Tooltip("按住拖出当前单张照片到其他应用").DragDataFrom(func() transfer.Data {
+					if p, ok := a.selectedPhoto(); ok {
+						if data, err := transfer.FileData(p.Path); err == nil {
+							return data
+						}
 					}
-					if data, dragErr := transfer.FileData(p.Path); dragErr == nil {
-						ui.Button("拖出图片").Style(s.FontSize(11)).Tooltip("按住拖到其他应用").DragData(data)
-					}
+					return transfer.Data{}
 				})
 			}
 
@@ -869,9 +932,13 @@ func (a *app) gridView() {
 					s.Gap(6),
 				)
 				if !isAndroid {
-					if data, dragErr := transfer.FileData(p.Path); dragErr == nil {
-						tile = tile.DragData(data)
-					}
+					path := p.Path
+					tile = tile.DragDataFrom(func() transfer.Data {
+						if data, dragErr := transfer.FileData(path); dragErr == nil {
+							return data
+						}
+						return transfer.Data{}
+					})
 				}
 				tile.Children(func() {
 					ui.Box().Style(
@@ -910,6 +977,32 @@ func (a *app) gridView() {
 						})
 						ui.Show(func() bool {
 							_ = a.pickedRevSig.Get()
+							return a.isRejected(p.Path)
+						}, func() {
+							ui.Box().Style(
+								s.Position(s.Absolute),
+								s.Top(0),
+								s.Right(0),
+								s.Bottom(0),
+								s.Left(0),
+								s.Background(s.Hex("#111315").Alpha(.58)),
+							).PassThrough(func() bool { return true })
+							ui.Box().Style(
+								s.Position(s.Absolute),
+								s.Top(6),
+								s.Right(6),
+								s.Width(22),
+								s.Height(22),
+								s.Radius(11),
+								s.Background(s.Hex("#d97a7a").Alpha(.9)),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Children(func() {
+								ui.Icon(iconReject).Style(s.Width(12), s.Height(12), s.TextColor(s.Hex("#240c0c")))
+							})
+						})
+						ui.Show(func() bool {
+							_ = a.pickedRevSig.Get()
 							return a.isPicked(p.Path)
 						}, func() {
 							ui.Box().Style(
@@ -927,7 +1020,18 @@ func (a *app) gridView() {
 							})
 						})
 					})
-					ui.Text(p.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1))
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(4)).Children(func() {
+						ui.Text(p.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.MaxLines(1), s.Grow(1), s.MinWidth(0))
+						ui.Show(func() bool {
+							_ = a.pickedRevSig.Get()
+							return a.photoRating(p.Path) > 0
+						}, func() {
+							ui.Text(func() string {
+								_ = a.pickedRevSig.Get()
+								return strings.Repeat("★", int(a.photoRating(p.Path)))
+							}).Style(s.FontSize(10), s.TextColor(s.Hex("#d7be82")), s.NoWrap(true), s.Shrink(0))
+						})
+					})
 				})
 			}).CellSize(size, size-10).
 				Select(a.selectedPathSig).
@@ -1031,6 +1135,38 @@ func (a *app) infoPanel() {
 					exposureStat("光圈", valueOrUnknown(p.Meta.Aperture))
 				})
 				ui.Divider()
+				ui.Dynamic(func() {
+					_ = a.pickedRevSig.Get()
+					flag := a.photoFlag(p.Path)
+					rating := a.photoRating(p.Path)
+					flagLabel := "未标记"
+					flagColor := s.Palette.TextMuted
+					switch flag {
+					case flagPicked:
+						flagLabel = "✓ 留用"
+						flagColor = s.Palette.Accent
+					case flagRejected:
+						flagLabel = "✕ 已排除"
+						flagColor = s.Hex("#d97a7a")
+					}
+					ratingLabel := "未评分"
+					ratingColor := s.Palette.TextMuted
+					if rating > 0 {
+						ratingLabel = strings.Repeat("★", int(rating)) + strings.Repeat("☆", int(5-rating))
+						ratingColor = s.Hex("#d7be82")
+					}
+					ui.Column().Style(s.Gap(8)).Children(func() {
+						ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+							ui.Text("选片状态").Style(s.FontSize(11), s.Width(52), s.Shrink(0), s.TextColor(s.Palette.TextMuted))
+							ui.Text(flagLabel).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(flagColor))
+						})
+						ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+							ui.Text("星级评分").Style(s.FontSize(11), s.Width(52), s.Shrink(0), s.TextColor(s.Palette.TextMuted))
+							ui.Text(ratingLabel).Style(s.FontSize(11), s.TextColor(ratingColor))
+						})
+					})
+				})
+				ui.Divider()
 				infoRow("相机", p.Meta.Camera)
 				infoRow("镜头", p.Meta.Lens)
 				infoRow("焦距", p.Meta.FocalLength)
@@ -1048,6 +1184,11 @@ func (a *app) infoPanel() {
 				infoRow("格式", p.typeLabel())
 				infoRow("大小", formatBytes(p.Size))
 				infoRow("修改时间", p.Modified.Format("2006-01-02 15:04"))
+				if !isAndroid {
+					ui.Divider()
+					ui.Text("快捷键：P 留用 · X 排除 · U 清除 · 1-5 星 · 0 清星 · A 自动下一张").
+						Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.MaxLines(2))
+				}
 			})
 		})
 	})
@@ -1161,6 +1302,335 @@ func (a *app) folderBrowserSheet() {
 					})
 				})
 			})
+		})
+	})
+}
+
+func (a *app) cullFilterCapsule() {
+	ui.Show(func() bool {
+		_ = a.photosRevSig.Get()
+		return len(a.photos) > 0
+	}, func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Row().Style(
+				s.Background(s.Hex("#111315")),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.Radius(7),
+				s.Padding(2),
+				s.Gap(2),
+				s.Align(s.Center),
+			).Children(func() {
+				// 1. All photos button
+				allActive := func() bool {
+					return !a.onlyPickedSig.Get() && !a.onlyRejectedSig.Get() && a.minRatingSig.Get() == 0 && !a.hideRejectedSig.Get()
+				}
+				ui.ButtonBase().Style(
+					s.Height(24),
+					s.Padding(0, 8),
+					s.Radius(5),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(func() s.Color {
+						if allActive() {
+							return s.Palette.Accent.Alpha(.14)
+						}
+						return s.Transparent
+					}),
+					s.TextColor(func() s.Color {
+						if allActive() {
+							return s.Palette.Accent
+						}
+						return s.Palette.TextMuted
+					}),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).Label("全部照片").Tooltip("显示全部照片（清除选片与星级筛选）").OnClick(func() {
+					a.setFlagFilter(flagNone)
+				}).Children(func() {
+					ui.Text(func() string {
+						_ = a.photosRevSig.Get()
+						return fmt.Sprintf("全部 %d", len(a.photos))
+					}).Style(s.FontSize(11), s.NoWrap(true))
+				})
+
+				// 2. Picked filter toggle button
+				ui.ButtonBase().Style(
+					s.Height(24),
+					s.Padding(0, 8),
+					s.Radius(5),
+					s.Gap(4),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(func() s.Color {
+						if a.onlyPickedSig.Get() {
+							return s.Palette.Accent.Alpha(.16)
+						}
+						return s.Transparent
+					}),
+					s.TextColor(func() s.Color {
+						if a.onlyPickedSig.Get() {
+							return s.Palette.Accent
+						}
+						_ = a.pickedRevSig.Get()
+						if a.pickedCount() > 0 {
+							return s.Palette.Text
+						}
+						return s.Palette.TextMuted
+					}),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).Label("已选筛选").Tooltip("仅显示已选留用照片 (P 标记)").OnClick(func() {
+					if !a.onlyPickedSig.Peek() && a.pickedCount() == 0 {
+						a.setStatus("还没有已选照片，按 P 或点「留用」即可标记", false)
+						return
+					}
+					a.setFlagFilter(flagPicked)
+				}).Children(func() {
+					ui.Icon(iconPick).Style(s.Width(11), s.Height(11))
+					ui.Text(func() string {
+						_ = a.pickedRevSig.Get()
+						return fmt.Sprintf("已选 %d", a.pickedCount())
+					}).Style(s.FontSize(11), s.NoWrap(true))
+				})
+
+				// 3. Star & reject filter menu
+				ui.Dynamic(func() {
+					_ = a.pickedRevSig.Get()
+					minR := a.minRatingSig.Get()
+					onlyRej := a.onlyRejectedSig.Get()
+					hideRej := a.hideRejectedSig.Get()
+					label := "★ 筛选"
+					textColor := s.Palette.TextMuted
+					switch {
+					case minR > 0:
+						label = fmt.Sprintf("★%d+", minR)
+						textColor = s.Hex("#d7be82")
+					case onlyRej:
+						label = fmt.Sprintf("✕ 排除 %d", a.rejectedCount())
+						textColor = s.Hex("#d97a7a")
+					case hideRej:
+						label = "隐藏排除"
+						textColor = s.Palette.Accent
+					}
+					ui.MenuButton(label, func(m *ui.Menu) {
+						m.Item("不限星级").Checked(minR == 0 && !onlyRej).OnClick(func() {
+							a.setMinRatingFilter(0)
+						})
+						for stars := 5; stars >= 1; stars-- {
+							st := stars
+							cnt := a.ratedAtLeastCount(uint8(st))
+							itemLabel := fmt.Sprintf("%s (%d)", strings.Repeat("★", st), cnt)
+							if st < 5 {
+								itemLabel = fmt.Sprintf("%s 及以上 (%d)", strings.Repeat("★", st), cnt)
+							}
+							m.Item(itemLabel).Checked(minR == st).OnClick(func() {
+								a.setMinRatingFilter(st)
+							})
+						}
+						m.Separator()
+						m.Item(fmt.Sprintf("仅看已排除 (%d)", a.rejectedCount())).Checked(onlyRej).OnClick(func() {
+							a.setFlagFilter(flagRejected)
+						})
+						m.Item("隐藏已排除照片").Checked(hideRej).OnClick(a.toggleHideRejected)
+						if a.hasAnyCullMarks() {
+							m.Separator()
+							m.Item("清空全部标记与星级").OnClick(a.clearPicks)
+						}
+					}).Label("星级筛选").Style(s.FontSize(11), s.TextColor(textColor))
+				})
+			})
+
+			// 4. Desktop one-gesture multi-file drag-out pill
+			if !isAndroid {
+				ui.Show(func() bool {
+					_ = a.pickedRevSig.Get()
+					_ = a.photosRevSig.Get()
+					_ = a.trackFilter()
+					paths, _ := a.batchDragPaths()
+					return len(paths) > 0
+				}, func() {
+					ui.ButtonBase().Style(
+						s.Height(26),
+						s.Padding(0, 9),
+						s.Radius(6),
+						s.Gap(4),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Background(s.Palette.Accent.Alpha(.14)),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Accent.Alpha(.38)),
+						s.TextColor(s.Palette.Accent),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(s.Palette.Accent.Alpha(.22))),
+					).Label("拖出已选").Tooltip(func() string {
+						_ = a.pickedRevSig.Get()
+						_ = a.photosRevSig.Get()
+						_ = a.trackFilter()
+						paths, _ := a.batchDragPaths()
+						return fmt.Sprintf("按住拖出到 Lightroom / Photoshop 等应用（共 %d 张）", len(paths))
+					}).DragDataFrom(func() transfer.Data {
+						paths, _ := a.batchDragPaths()
+						if data, err := transfer.FileData(paths...); err == nil {
+							return data
+						}
+						return transfer.Data{}
+					}).Children(func() {
+						ui.Icon(iconDragOut).Style(s.Width(12), s.Height(12))
+						ui.Text(func() string {
+							_ = a.pickedRevSig.Get()
+							_ = a.photosRevSig.Get()
+							_ = a.trackFilter()
+							_, label := a.batchDragPaths()
+							return label
+						}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.NoWrap(true))
+					})
+				})
+			}
+		})
+	})
+}
+
+func (a *app) singleCullControls() {
+	ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+		ui.Row().Style(
+			s.Background(s.Hex("#121416")),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.Radius(7),
+			s.Padding(2, 6),
+			s.Gap(3),
+			s.Align(s.Center),
+		).Children(func() {
+			// Reject button (X)
+			ui.ButtonBase().Style(
+				s.Height(24),
+				s.Padding(0, 7),
+				s.Radius(5),
+				s.Gap(4),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(func() s.Color {
+					_ = a.pickedRevSig.Get()
+					if a.isRejected(a.selectedPathSig.Get()) {
+						return s.Hex("#d97a7a").Alpha(.18)
+					}
+					return s.Transparent
+				}),
+				s.TextColor(func() s.Color {
+					_ = a.pickedRevSig.Get()
+					if a.isRejected(a.selectedPathSig.Get()) {
+						return s.Hex("#d97a7a")
+					}
+					return s.Palette.TextMuted
+				}),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).Label("排除照片").Tooltip("标记为排除 (X) · Shift+X 自动下一张").OnClick(func() {
+				a.toggleRejectCurrentAdvance(false)
+			}).Children(func() {
+				ui.Icon(iconReject).Style(s.Width(12), s.Height(12))
+				if !isAndroid {
+					ui.Text("排除").Style(s.FontSize(11), s.NoWrap(true))
+				}
+			})
+
+			// Pick button (P)
+			ui.ButtonBase().Style(
+				s.Height(24),
+				s.Padding(0, 7),
+				s.Radius(5),
+				s.Gap(4),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Background(func() s.Color {
+					_ = a.pickedRevSig.Get()
+					if a.isPicked(a.selectedPathSig.Get()) {
+						return s.Palette.Accent.Alpha(.18)
+					}
+					return s.Transparent
+				}),
+				s.TextColor(func() s.Color {
+					_ = a.pickedRevSig.Get()
+					if a.isPicked(a.selectedPathSig.Get()) {
+						return s.Palette.Accent
+					}
+					return s.Palette.TextMuted
+				}),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).Label("留用照片").Tooltip("标记为留用已选 (P) · Shift+P 自动下一张").OnClick(func() {
+				a.togglePickCurrentAdvance(false)
+			}).Children(func() {
+				ui.Icon(iconPick).Style(s.Width(12), s.Height(12))
+				if !isAndroid {
+					ui.Text("留用").Style(s.FontSize(11), s.NoWrap(true))
+				}
+			})
+
+			ui.Box().Style(s.Width(1), s.Height(14), s.Background(s.Palette.Border), s.Margin(0, 3))
+
+			// 1-5 Star rating buttons
+			for st := uint8(1); st <= 5; st++ {
+				star := st
+				ui.ButtonBase().Style(
+					s.Width(22),
+					s.Height(24),
+					s.Radius(4),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.TextColor(func() s.Color {
+						_ = a.pickedRevSig.Get()
+						if a.photoRating(a.selectedPathSig.Get()) >= star {
+							return s.Hex("#d7be82")
+						}
+						return s.Hex("#555c59")
+					}),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).Label(fmt.Sprintf("%d 星", star)).Tooltip(fmt.Sprintf("评 %d 星 (%d) · 再点或按 0 清除", star, star)).OnClick(func() {
+					a.rateCurrentAdvance(star, false)
+				}).Children(func() {
+					ui.Show(func() bool {
+						_ = a.pickedRevSig.Get()
+						return a.photoRating(a.selectedPathSig.Get()) >= star
+					}, func() {
+						ui.Icon(iconStarFilled).Style(s.Width(13), s.Height(13))
+					}, func() {
+						ui.Icon(iconStarOutline).Style(s.Width(13), s.Height(13))
+					})
+				})
+			}
+		})
+
+		// Auto-advance toggle (A)
+		ui.ButtonBase().Style(
+			s.Height(26),
+			s.Padding(0, 7),
+			s.Radius(5),
+			s.Gap(4),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(func() s.Color {
+				if a.autoAdvanceSig.Get() {
+					return s.Palette.Accent.Alpha(.14)
+				}
+				return s.Transparent
+			}),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				if a.autoAdvanceSig.Get() {
+					return s.Palette.Accent.Alpha(.32)
+				}
+				return s.Transparent
+			}),
+			s.TextColor(func() s.Color {
+				if a.autoAdvanceSig.Get() {
+					return s.Palette.Accent
+				}
+				return s.Palette.TextMuted
+			}),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+		).Label("自动下一张").Tooltip("打标或打星后自动跳到下一张 (A)").OnClick(a.toggleAutoAdvance).Children(func() {
+			ui.Icon(iconAutoNext).Style(s.Width(12), s.Height(12))
+			if !isAndroid {
+				ui.Text("自动下一张").Style(s.FontSize(11), s.NoWrap(true))
+			}
 		})
 	})
 }

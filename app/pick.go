@@ -6,19 +6,142 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const pickedExportDirName = "jianshan-picked"
 
-func (a *app) isPicked(path string) bool {
-	if path == "" {
-		return false
-	}
-	return a.picked[path]
+func (a *app) initCullStore(dir string) {
+	a.cullStore = newCullStore(dir)
 }
 
-func (a *app) pickedCount() int {
-	return len(a.picked)
+func (a *app) flushCullStore() {
+	if a.cullStore != nil {
+		a.cullStore.Flush()
+	}
+}
+
+func (a *app) isPicked(path string) bool {
+	return path != "" && a.picked[path]
+}
+
+func (a *app) isRejected(path string) bool {
+	return path != "" && a.rejected[path]
+}
+
+func (a *app) photoFlag(path string) cullFlag {
+	if path == "" {
+		return flagNone
+	}
+	if a.picked[path] {
+		return flagPicked
+	}
+	if a.rejected[path] {
+		return flagRejected
+	}
+	return flagNone
+}
+
+func (a *app) photoRating(path string) uint8 {
+	if path == "" {
+		return 0
+	}
+	return a.ratings[path]
+}
+
+func (a *app) pickedCount() int   { return len(a.picked) }
+func (a *app) rejectedCount() int { return len(a.rejected) }
+
+func (a *app) ratedAtLeastCount(minStars uint8) int {
+	if minStars == 0 {
+		return len(a.photos)
+	}
+	n := 0
+	for _, r := range a.ratings {
+		if r >= minStars {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *app) hasAnyCullMarks() bool {
+	return len(a.picked) > 0 || len(a.rejected) > 0 || len(a.ratings) > 0
+}
+
+func (a *app) snapshotFolderCull() map[string]photoCull {
+	if !a.hasAnyCullMarks() {
+		return nil
+	}
+	now := time.Now().Unix()
+	out := make(map[string]photoCull, max(len(a.picked)+len(a.rejected), len(a.ratings)))
+	for _, p := range a.photos {
+		c := photoCull{
+			Flag:   a.photoFlag(p.Path),
+			Rating: a.ratings[p.Path],
+		}
+		if !c.isZero() {
+			c.Updated = now
+			out[p.Name] = c
+		}
+	}
+	return out
+}
+
+func (a *app) persistFolderCull() {
+	if a.cullStore == nil || a.dir == "" {
+		return
+	}
+	a.cullStore.ScheduleSave(a.dir, a.snapshotFolderCull())
+}
+
+func (a *app) applyLoadedCull(loaded map[string]photoCull) {
+	clear(a.picked)
+	clear(a.rejected)
+	clear(a.ratings)
+	if len(loaded) == 0 {
+		return
+	}
+	for _, p := range a.photos {
+		mark, ok := loaded[p.Name]
+		if !ok || mark.isZero() {
+			continue
+		}
+		switch mark.Flag {
+		case flagPicked:
+			a.picked[p.Path] = true
+		case flagRejected:
+			a.rejected[p.Path] = true
+		}
+		if mark.Rating >= 1 && mark.Rating <= 5 {
+			a.ratings[p.Path] = mark.Rating
+		}
+	}
+}
+
+func (a *app) setPhotoFlag(path string, flag cullFlag) {
+	if path == "" {
+		return
+	}
+	switch flag {
+	case flagPicked:
+		delete(a.rejected, path)
+		a.picked[path] = true
+	case flagRejected:
+		delete(a.picked, path)
+		a.rejected[path] = true
+	default:
+		delete(a.picked, path)
+		delete(a.rejected, path)
+	}
+	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
+	if len(a.picked) == 0 && a.onlyPickedSig.Peek() {
+		a.onlyPickedSig.Set(false)
+	}
+	if len(a.rejected) == 0 && a.onlyRejectedSig.Peek() {
+		a.onlyRejectedSig.Set(false)
+	}
+	a.persistFolderCull()
 }
 
 func (a *app) togglePick(path string) {
@@ -26,48 +149,232 @@ func (a *app) togglePick(path string) {
 		return
 	}
 	if a.picked[path] {
-		delete(a.picked, path)
+		a.setPhotoFlag(path, flagNone)
 	} else {
-		a.picked[path] = true
+		a.setPhotoFlag(path, flagPicked)
+	}
+}
+
+func (a *app) toggleReject(path string) {
+	if path == "" {
+		return
+	}
+	if a.rejected[path] {
+		a.setPhotoFlag(path, flagNone)
+	} else {
+		a.setPhotoFlag(path, flagRejected)
+	}
+}
+
+func (a *app) setPhotoRating(path string, rating uint8) {
+	if path == "" {
+		return
+	}
+	if rating > 5 {
+		rating = 5
+	}
+	if rating == 0 {
+		delete(a.ratings, path)
+	} else {
+		a.ratings[path] = rating
 	}
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
-	if len(a.picked) == 0 && a.onlyPickedSig.Peek() {
-		a.onlyPickedSig.Set(false)
+	a.persistFolderCull()
+}
+
+func (a *app) togglePhotoRating(path string, rating uint8) {
+	if path == "" {
+		return
 	}
+	if rating > 0 && a.ratings[path] == rating {
+		a.setPhotoRating(path, 0)
+	} else {
+		a.setPhotoRating(path, rating)
+	}
+}
+
+// advanceAfterCull moves selection to the next photo when auto-advance is
+// active (or Shift was held), handling the case where mutating the mark caused
+// the current photo to leave the active filter smoothly.
+func (a *app) advanceAfterCull(prevItems []photo, prevIdx int) {
+	nextItems := a.visiblePhotos()
+	if len(nextItems) == 0 {
+		a.selectVisible(nextItems, 0)
+		return
+	}
+	if prevIdx >= 0 && prevIdx+1 < len(prevItems) {
+		nextPath := prevItems[prevIdx+1].Path
+		if ni := a.visibleIndexForPath(nextItems, nextPath); ni >= 0 {
+			a.selectVisible(nextItems, ni)
+			return
+		}
+	}
+	a.selectVisible(nextItems, min(max(prevIdx, 0), len(nextItems)-1))
 }
 
 func (a *app) togglePickCurrent() {
-	if p, ok := a.selectedPhoto(); ok {
-		a.togglePick(p.Path)
+	a.togglePickCurrentAdvance(false)
+}
+
+func (a *app) togglePickCurrentAdvance(forceAdvance bool) {
+	p, ok := a.selectedPhoto()
+	if !ok {
+		return
 	}
+	prevItems := a.visiblePhotos()
+	prevIdx := a.currentVisibleIndex(prevItems)
+	wasPicked := a.isPicked(p.Path)
+	a.togglePick(p.Path)
+	if (forceAdvance || a.autoAdvanceSig.Peek()) && !wasPicked {
+		a.advanceAfterCull(prevItems, prevIdx)
+	}
+}
+
+func (a *app) toggleRejectCurrentAdvance(forceAdvance bool) {
+	p, ok := a.selectedPhoto()
+	if !ok {
+		return
+	}
+	prevItems := a.visiblePhotos()
+	prevIdx := a.currentVisibleIndex(prevItems)
+	wasRejected := a.isRejected(p.Path)
+	a.toggleReject(p.Path)
+	if (forceAdvance || a.autoAdvanceSig.Peek()) && !wasRejected {
+		a.advanceAfterCull(prevItems, prevIdx)
+	}
+}
+
+func (a *app) clearFlagCurrentAdvance(forceAdvance bool) {
+	p, ok := a.selectedPhoto()
+	if !ok {
+		return
+	}
+	prevItems := a.visiblePhotos()
+	prevIdx := a.currentVisibleIndex(prevItems)
+	a.setPhotoFlag(p.Path, flagNone)
+	if forceAdvance || a.autoAdvanceSig.Peek() {
+		a.advanceAfterCull(prevItems, prevIdx)
+	}
+}
+
+func (a *app) rateCurrentAdvance(rating uint8, forceAdvance bool) {
+	p, ok := a.selectedPhoto()
+	if !ok {
+		return
+	}
+	prevItems := a.visiblePhotos()
+	prevIdx := a.currentVisibleIndex(prevItems)
+	prevRating := a.photoRating(p.Path)
+	if rating == 0 {
+		a.setPhotoRating(p.Path, 0)
+	} else {
+		a.togglePhotoRating(p.Path, rating)
+	}
+	if (forceAdvance || a.autoAdvanceSig.Peek()) && rating > 0 && prevRating != rating {
+		a.advanceAfterCull(prevItems, prevIdx)
+	}
+}
+
+func (a *app) setFlagFilter(mode cullFlag) {
+	switch mode {
+	case flagPicked:
+		if a.onlyPickedSig.Peek() {
+			a.onlyPickedSig.Set(false)
+		} else {
+			a.onlyRejectedSig.Set(false)
+			a.onlyPickedSig.Set(true)
+		}
+	case flagRejected:
+		if a.onlyRejectedSig.Peek() {
+			a.onlyRejectedSig.Set(false)
+		} else {
+			a.onlyPickedSig.Set(false)
+			a.hideRejectedSig.Set(false)
+			a.minRatingSig.Set(0)
+			a.onlyRejectedSig.Set(true)
+		}
+	default:
+		a.onlyPickedSig.Set(false)
+		a.onlyRejectedSig.Set(false)
+		a.minRatingSig.Set(0)
+		a.hideRejectedSig.Set(false)
+	}
+}
+
+func (a *app) setMinRatingFilter(minStars int) {
+	if minStars < 0 || minStars > 5 {
+		minStars = 0
+	}
+	a.onlyRejectedSig.Set(false)
+	a.minRatingSig.Set(minStars)
+}
+
+func (a *app) toggleHideRejected() {
+	next := !a.hideRejectedSig.Peek()
+	if next {
+		a.onlyRejectedSig.Set(false)
+	}
+	a.hideRejectedSig.Set(next)
 }
 
 func (a *app) clearPicks() {
-	if len(a.picked) == 0 {
+	if !a.hasAnyCullMarks() {
 		return
 	}
 	clear(a.picked)
+	clear(a.rejected)
+	clear(a.ratings)
 	a.onlyPickedSig.Set(false)
+	a.onlyRejectedSig.Set(false)
+	a.minRatingSig.Set(0)
+	a.hideRejectedSig.Set(false)
 	a.pickedRevSig.Set(a.pickedRevSig.Peek() + 1)
+	a.persistFolderCull()
+	a.flushCullStore()
 }
 
-func (a *app) targetActionPaths() []string {
+// batchDragPaths returns the file paths for the top-bar quick drag-out pill:
+// active culling filter results take precedence; otherwise all picked photos.
+func (a *app) batchDragPaths() (paths []string, label string) {
+	cullFiltered := a.onlyPickedSig.Peek() || a.onlyRejectedSig.Peek() || a.minRatingSig.Peek() > 0
+	if cullFiltered {
+		vis := a.visiblePhotos()
+		if len(vis) == 0 {
+			return nil, ""
+		}
+		out := make([]string, len(vis))
+		for i := range vis {
+			out[i] = vis[i].Path
+		}
+		if a.onlyPickedSig.Peek() && a.minRatingSig.Peek() == 0 {
+			return out, fmt.Sprintf("拖出已选 (%d)", len(out))
+		}
+		return out, fmt.Sprintf("拖出筛选 (%d)", len(out))
+	}
 	if len(a.picked) > 0 {
-		var out []string
+		out := make([]string, 0, len(a.picked))
 		for _, p := range a.visiblePhotos() {
 			if a.picked[p.Path] {
 				out = append(out, p.Path)
 			}
 		}
-		if len(out) > 0 {
-			return out
-		}
-		for _, p := range a.photos {
-			if a.picked[p.Path] {
-				out = append(out, p.Path)
+		if len(out) == 0 {
+			for _, p := range a.photos {
+				if a.picked[p.Path] {
+					out = append(out, p.Path)
+				}
 			}
 		}
-		return out
+		if len(out) > 0 {
+			return out, fmt.Sprintf("拖出已选 (%d)", len(out))
+		}
+	}
+	return nil, ""
+}
+
+func (a *app) targetActionPaths() []string {
+	if paths, _ := a.batchDragPaths(); len(paths) > 0 {
+		return paths
 	}
 	if p, ok := a.selectedPhoto(); ok {
 		return []string{p.Path}

@@ -30,12 +30,13 @@ const (
 	sortShutter
 	sortFocal
 	sortCamera
+	sortRating
 )
 
-var sortModes = []sortMode{sortName, sortModified, sortSize, sortType, sortCaptured, sortPixels, sortISO, sortAperture, sortShutter, sortFocal, sortCamera}
+var sortModes = []sortMode{sortName, sortModified, sortSize, sortType, sortRating, sortCaptured, sortPixels, sortISO, sortAperture, sortShutter, sortFocal, sortCamera}
 
 func (s sortMode) label() string {
-	return []string{"文件名", "修改时间", "文件大小", "文件类型", "拍摄时间", "像素尺寸", "ISO", "光圈", "快门", "焦距", "相机"}[s]
+	return []string{"文件名", "修改时间", "文件大小", "文件类型", "拍摄时间", "像素尺寸", "ISO", "光圈", "快门", "焦距", "相机", "星级"}[s]
 }
 
 func (s sortMode) needsMetadata() bool {
@@ -65,20 +66,25 @@ func (p photo) isRaw() bool       { return rawExtensions[p.Ext] }
 func (p photo) typeLabel() string { return strings.TrimPrefix(strings.ToUpper(p.Ext), ".") }
 
 type filterState struct {
-	Query, Ext                  string
-	MinISO, MaxISO              int
-	HasISO, OnlyRaw, OnlyPicked bool
+	Query, Ext                                              string
+	MinISO, MaxISO                                          int
+	MinRating                                               uint8
+	HasISO, OnlyRaw, OnlyPicked, OnlyRejected, HideRejected bool
 }
 
 func (f filterState) active() bool {
-	return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw || f.OnlyPicked
+	return strings.TrimSpace(f.Query) != "" || f.Ext != "" || f.HasISO || f.OnlyRaw || f.OnlyPicked || f.OnlyRejected || f.HideRejected || f.MinRating > 0
+}
+
+func (f filterState) needsCullState() bool {
+	return f.OnlyPicked || f.OnlyRejected || f.HideRejected || f.MinRating > 0
 }
 
 func (f filterState) matches(p photo, picked map[string]bool) bool {
-	return f.matchesPrepared(p, picked, strings.ToLower(strings.TrimSpace(f.Query)))
+	return f.matchesPrepared(p, picked, nil, nil, strings.ToLower(strings.TrimSpace(f.Query)))
 }
 
-func (f filterState) matchesPrepared(p photo, picked map[string]bool, lowerQuery string) bool {
+func (f filterState) matchesPrepared(p photo, picked, rejected map[string]bool, ratings map[string]uint8, lowerQuery string) bool {
 	if lowerQuery != "" && !containsFold(p.Name, lowerQuery) {
 		return false
 	}
@@ -89,6 +95,15 @@ func (f filterState) matchesPrepared(p photo, picked map[string]bool, lowerQuery
 		return false
 	}
 	if f.OnlyPicked && !picked[p.Path] {
+		return false
+	}
+	if f.OnlyRejected && !rejected[p.Path] {
+		return false
+	}
+	if f.HideRejected && rejected[p.Path] {
+		return false
+	}
+	if f.MinRating > 0 && ratings[p.Path] < f.MinRating {
 		return false
 	}
 	if f.HasISO {
@@ -172,39 +187,53 @@ func parseISORange(minText, maxText string) isoRange {
 
 func (a *app) currentFilter() filterState {
 	iso := parseISORange(a.isoMinTextSig.Peek(), a.isoMaxTextSig.Peek())
+	minR := a.minRatingSig.Peek()
+	if minR < 0 || minR > 5 {
+		minR = 0
+	}
 	return filterState{
-		Query:      a.filterQuerySig.Peek(),
-		Ext:        a.filterExtSig.Peek(),
-		MinISO:     iso.minISO,
-		MaxISO:     iso.maxISO,
-		HasISO:     a.filterHasISOSig.Peek(),
-		OnlyRaw:    a.filterOnlyRawSig.Peek(),
-		OnlyPicked: a.onlyPickedSig.Peek(),
+		Query:        a.filterQuerySig.Peek(),
+		Ext:          a.filterExtSig.Peek(),
+		MinISO:       iso.minISO,
+		MaxISO:       iso.maxISO,
+		MinRating:    uint8(minR),
+		HasISO:       a.filterHasISOSig.Peek(),
+		OnlyRaw:      a.filterOnlyRawSig.Peek(),
+		OnlyPicked:   a.onlyPickedSig.Peek(),
+		OnlyRejected: a.onlyRejectedSig.Peek(),
+		HideRejected: a.hideRejectedSig.Peek(),
 	}
 }
 
 func (a *app) trackFilter() filterState {
 	iso := parseISORange(a.isoMinTextSig.Get(), a.isoMaxTextSig.Get())
+	minR := a.minRatingSig.Get()
+	if minR < 0 || minR > 5 {
+		minR = 0
+	}
 	return filterState{
-		Query:      a.filterQuerySig.Get(),
-		Ext:        a.filterExtSig.Get(),
-		MinISO:     iso.minISO,
-		MaxISO:     iso.maxISO,
-		HasISO:     a.filterHasISOSig.Get(),
-		OnlyRaw:    a.filterOnlyRawSig.Get(),
-		OnlyPicked: a.onlyPickedSig.Get(),
+		Query:        a.filterQuerySig.Get(),
+		Ext:          a.filterExtSig.Get(),
+		MinISO:       iso.minISO,
+		MaxISO:       iso.maxISO,
+		MinRating:    uint8(minR),
+		HasISO:       a.filterHasISOSig.Get(),
+		OnlyRaw:      a.filterOnlyRawSig.Get(),
+		OnlyPicked:   a.onlyPickedSig.Get(),
+		OnlyRejected: a.onlyRejectedSig.Get(),
+		HideRejected: a.hideRejectedSig.Get(),
 	}
 }
 
 // visiblePhotosTracked subscribes reactive readers to folder, filter, sort,
-// and pick changes, returning the filtered and sorted photo list.
+// and culling changes, returning the filtered and sorted photo list.
 func (a *app) visiblePhotosTracked() []photo {
 	photosRev := a.photosRevSig.Get()
 	f := a.trackFilter()
 	s := a.sortSig.Get()
 	desc := a.sortDescSig.Get()
 	pickedRev := a.lastPickedRev
-	if f.OnlyPicked {
+	if f.needsCullState() || s == sortRating {
 		pickedRev = a.pickedRevSig.Get()
 	}
 	return a.computeVisible(photosRev, pickedRev, f, s, desc)
@@ -218,8 +247,8 @@ func (a *app) visiblePhotos() []photo {
 }
 
 func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortMode, desc bool) []photo {
-	pickedChanged := f.OnlyPicked && a.lastPickedRev != pickedRev
-	if a.visibleValid && a.lastPhotosRev == photosRev && !pickedChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc {
+	cullChanged := (f.needsCullState() || s == sortRating) && a.lastPickedRev != pickedRev
+	if a.visibleValid && a.lastPhotosRev == photosRev && !cullChanged && a.lastFilter == f && a.lastSort == s && a.lastDescending == desc {
 		return a.visible
 	}
 	var out []photo
@@ -230,7 +259,7 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 		lowerQuery := strings.ToLower(strings.TrimSpace(f.Query))
 		out = make([]photo, 0, len(a.photos))
 		for _, p := range a.photos {
-			if f.matchesPrepared(p, a.picked, lowerQuery) {
+			if f.matchesPrepared(p, a.picked, a.rejected, a.ratings, lowerQuery) {
 				out = append(out, p)
 			}
 		}
@@ -368,14 +397,18 @@ func (a *app) sortPhotosWith(items []photo, sort sortMode, descending bool) {
 	// inside the O(N log N) comparator, and sort compact index entries rather
 	// than swapping large photo structs on every comparison.
 	switch sort {
-	case sortPixels, sortISO, sortAperture, sortShutter, sortFocal:
+	case sortPixels, sortISO, sortAperture, sortShutter, sortFocal, sortRating:
 		type numericEntry struct {
 			idx int
 			val float64
 		}
 		entries := make([]numericEntry, len(items))
 		for i := range items {
-			entries[i] = numericEntry{idx: i, val: sortValue(items[i], sort)}
+			if sort == sortRating {
+				entries[i] = numericEntry{idx: i, val: float64(a.ratings[items[i].Path])}
+			} else {
+				entries[i] = numericEntry{idx: i, val: sortValue(items[i], sort)}
+			}
 		}
 		slices.SortStableFunc(entries, func(ex, ey numericEntry) int {
 			if (ex.val == 0) != (ey.val == 0) {
