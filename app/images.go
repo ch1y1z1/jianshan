@@ -174,23 +174,22 @@ func (a *app) clearImages() {
 	a.indexedImages = 0
 }
 
-// wakeDroppedPaths retries paths whose decode job was dropped when a worker
-// queue was temporarily full. Only paths still tracked by mounted UI cells
-// receive a targeted signal notification.
-func (a *app) wakeDroppedPaths(limit int) {
-	if len(a.droppedPaths) == 0 || limit <= 0 {
+// wakeDroppedPaths retries every path whose decode job was dropped when a
+// worker queue was temporarily full. Unmounted off-screen signals have zero
+// subscribers and complete in nanoseconds, ensuring they never starve mounted
+// in-viewport cells; any visible cell that still hits a full queue simply
+// re-registers itself in droppedPaths for the next completion.
+func (a *app) wakeDroppedPaths() {
+	if len(a.droppedPaths) == 0 {
 		return
 	}
-	woken := 0
+	paths := make([]string, 0, len(a.droppedPaths))
 	for path := range a.droppedPaths {
-		delete(a.droppedPaths, path)
-		if _, tracked := a.imagePathSigs[path]; tracked {
-			a.notifyImagePath(path)
-			woken++
-			if woken >= limit {
-				break
-			}
-		}
+		paths = append(paths, path)
+	}
+	clear(a.droppedPaths)
+	for _, path := range paths {
+		a.notifyImagePath(path)
 	}
 }
 
@@ -399,6 +398,7 @@ func (a *app) handleMemoryWarning() {
 		}
 	}
 	a.drainPreviewQueues()
+	a.zoomEdgeSig.Set(zoomEdgeState{})
 	if dropped {
 		a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	}
@@ -553,7 +553,11 @@ func (a *app) processPreviewJob(job previewJob) {
 	}
 	a.win.Update(func() {
 		a.ensureImageIndex()
-		if a.generation != job.generation || a.images[job.key] != job.entry {
+		if a.generation != job.generation {
+			return
+		}
+		if a.images[job.key] != job.entry {
+			a.wakeDroppedPaths()
 			return
 		}
 		if job.entry.cancel != nil {
@@ -572,7 +576,7 @@ func (a *app) processPreviewJob(job previewJob) {
 			a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 		}
 		a.notifyImagePath(job.key.path)
-		a.wakeDroppedPaths(8)
+		a.wakeDroppedPaths()
 	})
 }
 
@@ -584,9 +588,8 @@ func (a *app) trimImages(large bool, keep imageKey) {
 	}
 	b := cacheBucket(large)
 	if large && a.cacheBytes[b] > budget {
-		// Evict stale full-resolution bitmaps of other photos first so one
-		// 45 MP full-res preload never wipes out lightweight adjacent previews.
 		currentPath := a.selectedPathSig.Peek()
+		// Pass 1: evict stale full-resolution bitmaps of other photos first.
 		for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
 			prev := e.lruPrev
 			if e.key != keep && !e.pending && e.bytes > 0 && e.full && e.key.path != currentPath {
@@ -594,7 +597,17 @@ func (a *app) trimImages(large bool, keep imageKey) {
 			}
 			e = prev
 		}
+		// Pass 2: evict off-screen adjacent previews before touching currentPath
+		// so background preloads finishing later never displace the viewed photo.
+		for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
+			prev := e.lruPrev
+			if e.key != keep && !e.pending && e.bytes > 0 && e.key.path != currentPath {
+				a.deleteImage(e.key)
+			}
+			e = prev
+		}
 	}
+	// Pass 3: only if still over budget, evict remaining oldest non-keep entries.
 	for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
 		prev := e.lruPrev
 		if e.key != keep && !e.pending && e.bytes > 0 {
@@ -626,6 +639,14 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 			data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori = fastData, rm, rmOK, ifd1Ori
 		} else {
 			data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
+			if err != nil {
+				// If a single-view <=256px tiny-thumbnail fallback failed on a
+				// platform without a native RAW decoder, retry the fast index
+				// (which now has scannedFallback=true) so the thumbnail renders.
+				if fastData, rm, rmOK, ifd1Ori, ok := fastRawPreviewWithInfo(ctx, p.Path, p.Ext, edge); ok {
+					data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori, fromPlatformRaw, err = fastData, rm, rmOK, ifd1Ori, false, nil
+				}
+			}
 		}
 	} else if edge <= thumbnailEdge && (p.Ext == ".jpg" || p.Ext == ".jpeg") {
 		// EXIF thumbnails are already close to grid size and avoid decoding the

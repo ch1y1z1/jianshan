@@ -130,6 +130,8 @@ func (a *app) notifyViewport() {
 		if cur.path != p.Path || edge > cur.edge {
 			a.zoomEdgeSig.Set(zoomEdgeState{path: p.Path, edge: edge})
 		}
+	} else if !v.isZoomed() && a.zoomEdgeSig.Peek().edge > 0 {
+		a.zoomEdgeSig.Set(zoomEdgeState{})
 	}
 }
 

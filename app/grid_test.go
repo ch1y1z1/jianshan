@@ -243,16 +243,23 @@ func TestQueueFullDropAndPruneCancelWakeSignals(t *testing.T) {
 	}
 	seedPhotos(a, items...)
 
-	// 1. Dropped visible request records path and wakeDroppedPaths notifies it.
+	// 1. Even with 100 off-screen stale dropped paths mixed in, wakeDroppedPaths
+	//    drains all of them so the in-viewport path is never starved.
+	for i := 0; i < 100; i++ {
+		p := fmt.Sprintf("/offscreen_%03d.jpg", i)
+		_ = a.imagePathSignal(p)
+		a.droppedPaths[p] = struct{}{}
+	}
 	sigA := a.imagePathSignal(items[0].Path)
 	a.droppedPaths[items[0].Path] = struct{}{}
-	a.wakeDroppedPaths(8)
+	a.wakeDroppedPaths()
 	if sigA.Peek() != 1 || len(a.droppedPaths) != 0 {
 		t.Fatalf("wakeDroppedPaths failed: sig=%d remaining=%d", sigA.Peek(), len(a.droppedPaths))
 	}
 
-	// 2. pruneImageCache cancels pending entries for kept in-viewport tiles and
-	//    defers waking them via AfterFrame without OwnedWrites.
+	// 2. pruneImageCache cancels pending entries AND moves kept droppedPaths into
+	//    pendingWakePaths, waking reused in-viewport tiles via AfterFrame with
+	//    zero OwnedWrites.
 	a.modeSig.Set(viewGrid)
 	tt := ui.NewTester(a.view, 1000, 600)
 	tt.Frame()
@@ -263,19 +270,24 @@ func TestQueueFullDropAndPruneCancelWakeSignals(t *testing.T) {
 			reRequested[path] = true
 		}
 	}
-	// Simulate an in-flight pending thumbnail for a.jpg before sort reverses.
+	// Simulate both a pending entry (a.jpg) and a queue-full dropped entry (b.jpg).
 	a.putImage(imageKey{path: items[0].Path, large: false, edge: thumbnailEdge}, &imageEntry{pending: true})
-	beforeRev := a.imagePathSignal(items[0].Path).Peek()
+	a.droppedPaths[items[1].Path] = struct{}{}
+	beforeRevA := a.imagePathSignal(items[0].Path).Peek()
+	beforeRevB := a.imagePathSignal(items[1].Path).Peek()
 
 	a.sortDescSig.Set(true)
 	tt.Frame() // computeVisible -> pruneImageCache queues pendingWakePaths -> AfterFrame flushes
-	tt.Frame() // woken cell re-runs ui.Dynamic and re-requests thumbnail
+	tt.Frame() // woken cells re-run ui.Dynamic and re-request thumbnails
 
-	if afterRev := a.imagePathSignal(items[0].Path).Peek(); afterRev <= beforeRev {
-		t.Fatalf("pruneImageCache did not wake reused in-viewport cell: before=%d after=%d", beforeRev, afterRev)
+	if afterRev := a.imagePathSignal(items[0].Path).Peek(); afterRev <= beforeRevA {
+		t.Fatalf("pruneImageCache did not wake reused pending cell: before=%d after=%d", beforeRevA, afterRev)
 	}
-	if !reRequested[items[0].Path] {
-		t.Fatal("reused in-viewport cell did not re-request thumbnail after prune cancel")
+	if afterRev := a.imagePathSignal(items[1].Path).Peek(); afterRev <= beforeRevB {
+		t.Fatalf("pruneImageCache did not wake kept dropped cell: before=%d after=%d", beforeRevB, afterRev)
+	}
+	if !reRequested[items[0].Path] || !reRequested[items[1].Path] {
+		t.Fatalf("reused in-viewport cells did not re-request thumbnails: %+v", reRequested)
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("unexpected untracked reads: %v", u)
@@ -319,5 +331,12 @@ func TestGridReentryResetsZoomEdgeForNextPhoto(t *testing.T) {
 	a.notifyViewport()
 	if got := a.zoomEdgeSig.Peek(); got.path != p2.Path || got.edge <= 0 {
 		t.Fatalf("notifyViewport did not update zoomEdgeSig for new photo: %+v", got)
+	}
+	// Resetting zoom back to fit clears zoomEdgeSig so clearing cache and
+	// re-zooming the same photo still triggers high-res decoding.
+	a.viewer.reset()
+	a.notifyViewport()
+	if got := a.zoomEdgeSig.Peek(); got.edge != 0 {
+		t.Fatalf("resetting zoom did not clear zoomEdgeSig: %+v", got)
 	}
 }

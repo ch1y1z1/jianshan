@@ -22,7 +22,7 @@ const (
 	rawFilePageSize     = 4096
 	rawFilePageSlots    = 4
 	rawMaxProbeSegments = 96
-	rawExifThumbMaxRead = 64 << 10
+	rawExifThumbMaxRead = 128 << 10
 )
 
 var (
@@ -462,31 +462,35 @@ func (c *rawIndexCache) getOrBuild(ctx context.Context, key rawIndexKey, build f
 	c.inflight[key] = call
 	c.mu.Unlock()
 
-	idx, ok := build()
-
-	c.mu.Lock()
-	delete(c.inflight, key)
-	if ok && idx != nil {
-		if old, exists := c.entries[key]; exists {
-			old.idx = idx
-			c.moveFrontLocked(old)
-			c.byPath[key.path] = old
-		} else {
-			if prevByPath, exists := c.byPath[key.path]; exists && prevByPath.key != key {
-				c.removeLocked(prevByPath)
-			}
-			n := &rawIndexNode{key: key, idx: idx}
-			c.entries[key] = n
-			c.byPath[key.path] = n
-			c.pushFrontLocked(n)
-			for len(c.entries) > c.limit && c.tail != nil {
-				c.removeLocked(c.tail)
+	var idx *rawFileIndex
+	var ok bool
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if ok && idx != nil {
+			if old, exists := c.entries[key]; exists {
+				old.idx = idx
+				c.moveFrontLocked(old)
+				c.byPath[key.path] = old
+			} else {
+				if prevByPath, exists := c.byPath[key.path]; exists && prevByPath.key != key {
+					c.removeLocked(prevByPath)
+				}
+				n := &rawIndexNode{key: key, idx: idx}
+				c.entries[key] = n
+				c.byPath[key.path] = n
+				c.pushFrontLocked(n)
+				for len(c.entries) > c.limit && c.tail != nil {
+					c.removeLocked(c.tail)
+				}
 			}
 		}
-	}
-	call.idx, call.ok = idx, ok
-	close(call.done)
-	c.mu.Unlock()
+		call.idx, call.ok = idx, ok
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	idx, ok = build()
 	return idx, ok
 }
 
@@ -496,6 +500,11 @@ func rawIndexMaxPreviewEdge(path string) int {
 		return 0
 	}
 	return idx.maxPreviewEdge
+}
+
+func rawIndexIsNoFastPath(path string) bool {
+	idx, ok := globalRawIndex.getByPath(path)
+	return ok && idx != nil && idx.noFastPath
 }
 
 func cachedRawMetadata(path string, size int64, modNano int64) (metadata, bool) {
@@ -717,8 +726,9 @@ func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, b
 		length := int64(binary.BigEndian.Uint32(header[88:92]))
 		if off >= 92 && length >= 16 && length <= maxRawPreviewBytes && off <= fileSize-length {
 			cands = append(cands, rawPreviewCandidate{off: off, length: length})
-			if rawMeta.Orientation == 0 || rawMeta.Camera == "" {
-				if sample, ok := rr.readSlice(off, int(min(length, int64(jpegHeaderReadLimit)))); ok {
+			hdrNeed := min(length, int64(jpegHeaderReadLimit))
+			if off+hdrNeed > int64(len(header)) || rawMeta.Orientation == 0 || rawMeta.Camera == "" || rawMeta.ISO == "" {
+				if sample, ok := rr.readSlice(off, int(hdrNeed)); ok {
 					rawMeta = parseJPEGMetadata(sample, rawMeta)
 				}
 			}
@@ -1742,8 +1752,15 @@ func collectCR3PreviewsFromReader(rr *rawFileReader, m metadata) ([]rawPreviewCa
 									if cand, ok := findBoxJPEG(mStart, mEnd); ok {
 										out = append(out, cand)
 									}
-								case "CMT1", "CMT2":
-									if m.Orientation == 0 || m.Camera == "" {
+								case "CMT1":
+									if m.Orientation == 0 || m.Camera == "" || mEnd > int64(len(rr.prefix)) {
+										n := int(min(mEnd-mStart, int64(jpegHeaderReadLimit)))
+										if buf, bok := rr.readSlice(mStart, n); bok {
+											m = parseTIFFPrimary(buf, m)
+										}
+									}
+								case "CMT2":
+									if m.ISO == "" || m.Shutter == "" || m.Aperture == "" || m.FocalLength == "" || m.Lens == "" || m.Captured.IsZero() || mEnd > int64(len(rr.prefix)) {
 										n := int(min(mEnd-mStart, int64(jpegHeaderReadLimit)))
 										if buf, bok := rr.readSlice(mStart, n); bok {
 											m = parseTIFFPrimary(buf, m)
@@ -1802,6 +1819,10 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 		isRegular = true
 		fileSize = st.Size()
 		modNano = st.ModTime().UnixNano()
+		key := rawIndexKey{path: path, size: fileSize, modNano: modNano}
+		if old, ok := globalRawIndex.get(key); ok && old != nil && old.noFastPath && old.scannedFallback && len(old.previews) == 0 {
+			return nil, errors.New("未找到可用的内嵌预览")
+		}
 		size := min(fileSize, int64(maxRawFallbackScan))
 		data = make([]byte, size)
 		n, readErr := io.ReadFull(f, data)
@@ -1852,10 +1873,14 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 	if len(best) == 0 {
 		if isRegular {
 			key := rawIndexKey{path: path, size: fileSize, modNano: modNano}
-			if old, ok := globalRawIndex.get(key); ok && old != nil && !old.scannedFallback {
-				cp := *old
-				cp.scannedFallback = true
-				globalRawIndex.put(key, &cp)
+			if old, ok := globalRawIndex.get(key); ok && old != nil {
+				if !old.scannedFallback {
+					cp := *old
+					cp.scannedFallback = true
+					globalRawIndex.put(key, &cp)
+				}
+			} else {
+				globalRawIndex.put(key, &rawFileIndex{noFastPath: true, scannedFallback: true})
 			}
 		}
 		return nil, errors.New("未找到可用的内嵌预览")

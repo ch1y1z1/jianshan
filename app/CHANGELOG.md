@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.1.22
+
+- **修复第二轮独立代码审查发现的全部 P0 / P1 / P2 问题**：
+  - **P0（网格满队漏唤醒）**：`wakeDroppedPaths` 改为全量排空 `droppedPaths`（无订阅者的离屏信号零开销消耗，不再抢占在屏单元唤醒额度）；`pruneImageCache` 在清空队列前将保留在可见集中的 `droppedPaths` 迁移至 `pendingWakePaths`；`processPreviewJob` 条目被替代早退时同步补唤队列，彻底消除大目录快滑或重排后的永久 `"…"` 卡死。
+  - **P1（RAW 元数据与回退缓存）**：修复 Canon CR3 远偏移/截断 `moov` 中 `CMT1` 解析后跳过 `CMT2`（ISO/快门/光圈/镜头/时间）及 Fuji RAF 近尾部截断漏读 ExifIFD 的问题；`embeddedJPEG` 入口先查 `globalRawIndex` 负缓存跳过无预览 RAW 的重复 128 MB 扫描；单图极小缩略图兜底在非 macOS 平台失败时自动回落至已索引缩略图而非首开报错。
+  - **P1（LRU 保护当前照片）**：`trimImages` 升级为三阶段淘汰（非当前全图 → 非当前离屏邻图 → 仅仍超限时才清理当前照片非 `keep` 条目），防止后台相邻预加载反客为主把当前浏览照片挤出缓存。
+  - **P2 加固**：复原缩放 / 清空缓存 / 内存警告同步归零 `zoomEdgeSig`；移除窄屏设置 `mobile.Sheet` 多余内层 `ui.Show` 恢复 400ms 退场动画，桌面弹窗支持 `⌘,` 二次切换关闭，安卓设置文案对齐单并发策略；`gridView` `AfterFrame` 增加 `idx < 0` 兜底放行 `scrollReady`；`rawIndexCache.getOrBuild` 用 `defer` 防止 panic 死锁、`findEmbeddedExifThumb` 读限升至 128 KiB、无快速预览 RAW 跳过重复 `sips` 全图预热，并清理无用死代码。
+
 ## 0.1.21
 
 - **修复独立代码审查发现的 2 项 P0 缺陷**：

@@ -93,21 +93,21 @@ func TestSettingsDialogCacheBudgetAndThemePersist(t *testing.T) {
 		t.Fatalf("shrinking cache did not evict excess bytes: %d", a.cacheBytes[1])
 	}
 
-	// Clearing cache empties image cache cleanly.
+	// Clearing cache empties image cache and resets zoomEdgeSig cleanly.
+	a.zoomEdgeSig.Set(zoomEdgeState{path: "a.nef", edge: 8192})
 	if err := tt.Click("清空缓存"); err != nil {
 		t.Fatalf("clear cache button: %v", err)
 	}
 	tt.Frame()
-	if len(a.images) != 0 {
-		t.Fatalf("clear cache left %d entries", len(a.images))
+	if len(a.images) != 0 || a.zoomEdgeSig.Peek().edge != 0 {
+		t.Fatalf("clear cache left %d entries, zoom=%+v", len(a.images), a.zoomEdgeSig.Peek())
 	}
 
-	if err := tt.Click("关闭"); err != nil {
-		t.Fatalf("close settings: %v", err)
-	}
+	// Cmd+, toggles settings closed from inside the modal dialog as well.
+	tt.Key(ui.Cmd, ui.KeyComma)
 	tt.Frame()
 	if a.settingsOpenSig.Peek() {
-		t.Fatal("settings dialog did not close")
+		t.Fatal("Cmd+, did not close open settings dialog")
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Fatalf("unexpected untracked reads: %v", u)

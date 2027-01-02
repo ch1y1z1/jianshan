@@ -283,6 +283,23 @@ func TestImageCacheEvictsOldEntries(t *testing.T) {
 		t.Fatalf("anti-thrash eviction failed: staleFull=%v adj=%v cur=%v",
 			b.images[staleFull] != nil, b.images[adj] != nil, b.images[cur] != nil)
 	}
+
+	// Pass 2 must protect the currently viewed photo even when newer off-screen
+	// adjacent preloads finished later and pushed currentPath to the LRU tail.
+	c := newApp()
+	c.selectedPathSig.Set("viewed.nef")
+	cBudget := c.previewCacheBudget()
+	viewed := imageKey{path: "viewed.nef", large: true, edge: 2048}
+	adj1 := imageKey{path: "adj1.nef", large: true, edge: 2048}
+	adj2 := imageKey{path: "adj2.nef", large: true, edge: 2048}
+	c.putImage(viewed, &imageEntry{bytes: cBudget * 4 / 10})
+	c.putImage(adj1, &imageEntry{bytes: cBudget * 4 / 10})
+	c.putImage(adj2, &imageEntry{bytes: cBudget * 4 / 10})
+	c.trimImages(true, adj2)
+	if c.images[viewed] == nil || c.images[adj1] != nil || c.images[adj2] == nil {
+		t.Fatalf("trimImages evicted viewed photo before off-screen preload: viewed=%v adj1=%v adj2=%v",
+			c.images[viewed] != nil, c.images[adj1] != nil, c.images[adj2] != nil)
+	}
 }
 
 // Optional acceptance check against a real camera file, supplied explicitly
@@ -1639,5 +1656,78 @@ func TestRawProbeLargeAPP1RejectsSOF3AndSingleViewTinyThumbFallback(t *testing.T
 	}
 	if _, err := decodeJPEGAtSize(hugeSOF, 8192, false); err == nil {
 		t.Fatal("decodeJPEGAtSize did not reject 196 MP JPEG")
+	}
+
+	// 5. Canon CR3 with trailing moov past 256 KiB containing BOTH CMT1 (Make/Ori)
+	//    and CMT2 (ISO 1600): CMT2 must NOT be skipped after CMT1 populates Camera/Ori.
+	box := func(typ string, payload []byte) []byte {
+		b := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+		copy(b[4:8], typ)
+		copy(b[8:], payload)
+		return b
+	}
+	var cmt1, cmt2 bytes.Buffer
+	cmt1.WriteString("II")
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(8))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(0x010f))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(6))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(38))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(0x0112))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(3))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(6))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(0))
+	cmt1.WriteString("Canon\x00")
+
+	cmt2.WriteString("II")
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint32(8))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint16(0x8827))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint16(3))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint32(1600))
+	_ = binary.Write(&cmt2, binary.LittleEndian, uint32(0))
+
+	prvwJPG := jpegFixture(t, 1620, 1080)
+	canonUUID := box("uuid", append(append(append([]byte(nil), cr3CanonUUID...), box("CMT1", cmt1.Bytes())...), box("CMT2", cmt2.Bytes())...))
+	prvwUUID := box("uuid", append(append([]byte(nil), cr3PreviewUUID...), box("PRVW", append(make([]byte, 16), prvwJPG...))...))
+	var tailCR3 []byte
+	tailCR3 = append(tailCR3, box("ftyp", []byte("crx \x00\x00\x00\x01crx "))...)
+	tailCR3 = append(tailCR3, box("mdat", make([]byte, rawHeaderReadLimit+32<<10))...)
+	tailCR3 = append(tailCR3, box("moov", canonUUID)...)
+	tailCR3 = append(tailCR3, prvwUUID...)
+	tailCR3Path := filepath.Join(dir, "trailing_cmt2.cr3")
+	if err := os.WriteFile(tailCR3Path, tailCR3, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, cr3Meta, hasMeta, ok := fastRawPreview(context.Background(), tailCR3Path, ".cr3", 2048)
+	if !ok || !hasMeta || cr3Meta.Orientation != 6 || cr3Meta.Camera != "Canon" || cr3Meta.ISO != "ISO 1600" {
+		t.Fatalf("trailing CR3 CMT2 meta = %+v (ok=%v hasMeta=%v), want Ori=6 Canon ISO 1600", cr3Meta, ok, hasMeta)
+	}
+
+	// 6. Previewless RAW must cache scannedFallback=true so repeated embeddedJPEG
+	//    calls skip re-reading/scanning 128 MB.
+	noPrevPath := filepath.Join(dir, "no_preview.dng")
+	if err := os.WriteFile(noPrevPath, make([]byte, 64<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := embeddedJPEG(context.Background(), noPrevPath); err == nil {
+		t.Fatal("previewless RAW unexpectedly returned preview")
+	}
+	st, err := os.Stat(noPrevPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, cached := globalRawIndex.get(rawIndexKey{path: noPrevPath, size: st.Size(), modNano: st.ModTime().UnixNano()})
+	if !cached || idx == nil || !idx.noFastPath || !idx.scannedFallback {
+		t.Fatalf("previewless RAW did not cache negative scannedFallback: cached=%v idx=%+v", cached, idx)
+	}
+	if !rawIndexIsNoFastPath(noPrevPath) {
+		t.Fatal("rawIndexIsNoFastPath did not report previewless RAW")
 	}
 }

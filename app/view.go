@@ -178,15 +178,16 @@ func (a *app) view() {
 				Detents: []float32{0.65, 0.9},
 				Label:   "设置",
 			}, func() {
-				ui.Show(a.settingsOpenSig, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(14)).Children(func() {
-						a.settingsContent()
-					})
+				ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(14)).Children(func() {
+					a.settingsContent()
 				})
 			})
 		}, func() {
 			ui.Dialog(a.settingsOpenSig, func(panel ui.Element) {
 				panel.Style(s.Width(480), s.Padding(20), s.Gap(14))
+				if !isAndroid {
+					panel.OverlayShortcut(ui.Cmd, ui.KeyComma, func() { a.settingsOpenSig.Set(false) })
+				}
 				a.settingsContent()
 			})
 		})
@@ -769,6 +770,11 @@ func (a *app) preloadFullResolution(p photo, currentEdge int) {
 		target = min(max(p.Meta.Width, p.Meta.Height), maxEdge)
 	}
 	if p.isRaw() {
+		if rawIndexIsNoFastPath(p.Path) {
+			// Previewless RAWs rely on external platform demosaic (e.g. macOS
+			// sips, capped at 4096px); skip redundant background full-res runs.
+			return
+		}
 		if rawMax := rawIndexMaxPreviewEdge(p.Path); rawMax > 0 {
 			target = min(target, rawMax)
 		}
@@ -992,9 +998,12 @@ func (a *app) gridView() {
 				if b.W <= 0 || b.H <= 0 {
 					return
 				}
-				stage = 1
 				if idx := a.currentVisibleIndex(a.visiblePhotos()); idx >= 0 {
+					stage = 1
 					grid.ScrollTo(idx, s.Center)
+				} else {
+					stage = 2
+					scrollReady.Set(true)
 				}
 				return
 			}
@@ -1168,9 +1177,19 @@ func (a *app) settingsContent() {
 			a.setCacheBudgetMB(opts[idx])
 		}
 	})
+	ui.Watch(a.cacheBudgetMBSig.Get, func(_, _ int) {
+		if idx := a.cacheBudgetOptionIndex(); cacheIdx.Peek() != idx {
+			cacheIdx.Set(idx)
+		}
+	})
 	themeIdx := ui.NewSignal(a.themeModeSig.Peek())
 	ui.Watch(themeIdx.Get, func(idx, _ int) {
 		a.setThemeMode(idx)
+	})
+	ui.Watch(a.themeModeSig.Get, func(v, _ int) {
+		if themeIdx.Peek() != v {
+			themeIdx.Set(v)
+		}
 	})
 
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -1179,9 +1198,13 @@ func (a *app) settingsContent() {
 	})
 	ui.Divider()
 
+	cacheHint := "用于常驻单图预览与相邻翻页预加载；调大后可缓存更多高像素 NEF / RAW，并自动扩展前后预加载张数。"
+	if isAndroid {
+		cacheHint = "用于常驻单图预览与翻页缓存；为保护外置读卡器，移动端保持单并发与前后各 1 张轻量预加载。"
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		ui.Text("内存缓存上限").Style(s.FontSize(13), s.FontWeight(s.Medium))
-		ui.Text("用于常驻单图预览与相邻翻页预加载；调大后可缓存更多高像素 NEF / RAW，并自动扩展前后预加载张数。").
+		ui.Text(cacheHint).
 			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(3))
 		ui.Segmented(cacheIdx, labels...).FillEqually().Label("内存缓存上限")
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {

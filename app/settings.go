@@ -112,6 +112,7 @@ func (a *app) clearImageCache() {
 	a.clearImages()
 	a.drainPreviewQueues()
 	globalRawIndex.clear()
+	a.zoomEdgeSig.Set(zoomEdgeState{})
 	a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
 	a.imageRevSig.Set(a.imageRevSig.Peek() + 1)
 	a.setStatus("已清空图片缓存", false)

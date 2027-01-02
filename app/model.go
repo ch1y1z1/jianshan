@@ -251,17 +251,13 @@ func (a *app) computeVisible(photosRev, pickedRev uint64, f filterState, s sortM
 // that cannot be shown in the new result. Ready images survive sorting;
 // pending work is canceled so the new viewport schedules its requests first.
 func (a *app) pruneImageCache(visible []photo, visibleIdx map[string]int) {
-	if len(a.imagePathSigs) > len(visibleIdx) {
-		for path := range a.imagePathSigs {
-			if _, keep := visibleIdx[path]; !keep {
-				delete(a.imagePathSigs, path)
-			}
-		}
-	}
+	// Move any queue-full dropped paths that remain in the new visible set into
+	// pendingWakePaths before draining queues so in-viewport cells always retry.
 	for path := range a.droppedPaths {
-		if _, keep := visibleIdx[path]; !keep {
-			delete(a.droppedPaths, path)
+		if _, keep := visibleIdx[path]; keep {
+			a.pendingWakePaths[path] = struct{}{}
 		}
+		delete(a.droppedPaths, path)
 	}
 	if len(a.images) == 0 {
 		return
