@@ -222,7 +222,9 @@ func (a *app) preloadImage(p photo, requestedEdge int) {
 }
 
 func (a *app) preloadFullImage(p photo, requestedEdge int) {
-	_, _, _ = a.requestImage(p, true, true, true, true, requestedEdge)
+	// Keep full-resolution preheating in the background preload queue so user
+	// navigation (urgentJobs) and visible thumbnails (jobs) always take priority.
+	_, _, _ = a.requestImage(p, true, false, true, true, requestedEdge)
 }
 
 func (a *app) requestImage(p photo, large, urgent, background, full bool, requestedEdge ...int) (*ui.Bitmap, error, bool) {
@@ -520,17 +522,32 @@ func (a *app) processPreviewJob(job previewJob) {
 			a.applyPhotoMetadata(job.photo.Path, meta)
 		}
 		a.trimImages(job.key.large, job.key)
+		if a.settingsOpenSig.Peek() {
+			a.cacheStatsRevSig.Set(a.cacheStatsRevSig.Peek() + 1)
+		}
 		a.notifyImagePath(job.key.path)
 	})
 }
 
 func (a *app) trimImages(large bool, keep imageKey) {
 	a.ensureImageIndex()
-	budget := int64(thumbnailBudget)
+	budget := a.thumbnailCacheBudget()
 	if large {
-		budget = platformPreviewBudget()
+		budget = a.previewCacheBudget()
 	}
 	b := cacheBucket(large)
+	if large && a.cacheBytes[b] > budget {
+		// Evict stale full-resolution bitmaps of other photos first so one
+		// 45 MP full-res preload never wipes out lightweight adjacent previews.
+		currentPath := a.selectedPathSig.Peek()
+		for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
+			prev := e.lruPrev
+			if e.key != keep && !e.pending && e.bytes > 0 && e.full && e.key.path != currentPath {
+				a.deleteImage(e.key)
+			}
+			e = prev
+		}
+	}
 	for e := a.lruTail[b]; a.cacheBytes[b] > budget && e != nil; {
 		prev := e.lruPrev
 		if e.key != keep && !e.pending && e.bytes > 0 {
@@ -555,10 +572,11 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 	fromPlatformRaw := false
 	var fastRawMeta metadata
 	hasFastRawMeta := false
+	fastRawIFD1Ori := 0
 	var thumbInfo jpegThumbnail
 	if p.isRaw() {
-		if fastData, rm, rmOK, ok := fastRawPreview(ctx, p.Path, p.Ext, edge); ok {
-			data, fastRawMeta, hasFastRawMeta = fastData, rm, rmOK
+		if fastData, rm, rmOK, ifd1Ori, ok := fastRawPreviewWithInfo(ctx, p.Path, p.Ext, edge); ok {
+			data, fastRawMeta, hasFastRawMeta, fastRawIFD1Ori = fastData, rm, rmOK, ifd1Ori
 		} else {
 			data, fromPlatformRaw, err = rawPreviewWithSource(ctx, p.Path)
 		}
@@ -648,7 +666,7 @@ func decodePhotoWithMeta(ctx context.Context, p photo, edge int) (image.Image, m
 			}
 			orientation = resolveEmbeddedOrientation(
 				b.Dx(), b.Dy(),
-				previewOri, 0,
+				previewOri, fastRawIFD1Ori,
 				rawMeta.Orientation, rawMeta.Width, rawMeta.Height,
 			)
 		}

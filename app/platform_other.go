@@ -11,13 +11,31 @@ import (
 
 const isAndroid = false
 
-func platformPreviewBudget() int64             { return 192 << 20 }
-func platformMaxPreviewEdge() int              { return 8192 }
-func platformDefaultInfoOpen() bool            { return true }
-func platformWorkerCount() int                 { return min(max(runtime.GOMAXPROCS(0), 2), 8) }
-func platformQueueCapacities() (int, int, int) { return 128, 32, 48 }
-func platformPreloadRadius() int               { return 2 }
-func platformEagerFullResolution() bool        { return true }
+func platformDefaultCacheBudgetMB() int   { return 512 }
+func platformCacheBudgetOptionsMB() []int { return []int{256, 512, 1024, 2048, 4096} }
+func platformPreviewBudget() int64        { return int64(platformDefaultCacheBudgetMB()) << 20 }
+func platformMaxPreviewEdge() int         { return 8192 }
+func platformDefaultInfoOpen() bool       { return true }
+func platformWorkerCount() int            { return min(max(runtime.GOMAXPROCS(0), 2), 8) }
+func platformQueueCapacities() (int, int, int) {
+	return 128, 32, 48
+}
+func platformPreloadRadius() int {
+	return platformPreloadRadiusForBudgetMB(platformDefaultCacheBudgetMB())
+}
+func platformPreloadRadiusForBudgetMB(mb int) int {
+	switch {
+	case mb >= 2048:
+		return 6
+	case mb >= 1024:
+		return 4
+	case mb >= 512:
+		return 3
+	default:
+		return 2
+	}
+}
+func platformEagerFullResolution() bool { return true }
 
 func platformDefaultBrowseRoot() string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

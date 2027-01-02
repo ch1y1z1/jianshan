@@ -61,6 +61,9 @@ func (a *app) view() {
 
 	root.Children(func() {
 		ui.Shortcut(ui.Cmd, ui.KeyO, a.openFolder)
+		if !isAndroid {
+			ui.Shortcut(ui.Cmd, ui.KeyComma, a.toggleSettings)
+		}
 		ui.Shortcut(0, ui.KeyG, a.toggleGrid)
 		ui.Shortcut(0, ui.KeyI, a.toggleInfo)
 		ui.Shortcut(0, ui.KeyP, a.togglePickCurrent)
@@ -81,10 +84,12 @@ func (a *app) view() {
 			if !isAndroid {
 				return true
 			}
-			return a.folderBrowserOpenSig.Get() || a.toolsOpenSig.Get() || (narrow.Get() && a.infoOpenSig.Get()) || a.modeSig.Get() == viewSingle
+			return a.settingsOpenSig.Get() || a.folderBrowserOpenSig.Get() || a.toolsOpenSig.Get() || (narrow.Get() && a.infoOpenSig.Get()) || a.modeSig.Get() == viewSingle
 		}, func() {
 			ui.Shortcut(0, ui.KeyEscape, func() {
 				switch {
+				case a.settingsOpenSig.Peek():
+					a.settingsOpenSig.Set(false)
 				case a.folderBrowserOpenSig.Peek():
 					a.folderBrowserOpenSig.Set(false)
 				case a.viewer.pressed:
@@ -161,6 +166,25 @@ func (a *app) view() {
 			Label:    "选择照片文件夹",
 		}, func() {
 			a.folderBrowserSheet()
+		})
+
+		// Settings dialog (desktop modal / narrow bottom sheet).
+		ui.Show(narrow, func() {
+			mobile.Sheet(a.settingsOpenSig, mobile.SheetOptions{
+				Detents: []float32{0.65, 0.9},
+				Label:   "设置",
+			}, func() {
+				ui.Show(a.settingsOpenSig, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(14)).Children(func() {
+						a.settingsContent()
+					})
+				})
+			})
+		}, func() {
+			ui.Dialog(a.settingsOpenSig, func(panel ui.Element) {
+				panel.Style(s.Width(480), s.Padding(20), s.Gap(14))
+				a.settingsContent()
+			})
 		})
 	})
 }
@@ -346,6 +370,10 @@ func (a *app) compactToolbar(c *ui.Context) {
 		})
 		iconButton("信息", iconInfo, a.infoOpenSig.Get).OnClick(a.toggleInfo)
 		iconButton("工具", iconTools, a.toolsOpenSig.Get).OnClick(func() { a.setToolsOpen(!a.toolsOpenSig.Peek()) })
+		settingsBtn := iconButton("设置", iconSettings, a.settingsOpenSig.Get).OnClick(a.toggleSettings)
+		if !isAndroid {
+			settingsBtn.Tooltip("设置  ⌘,")
+		}
 	})
 }
 
@@ -396,7 +424,7 @@ func (a *app) toolsBar() {
 				for i, label := range []string{"深色", "浅色", "跟随系统"} {
 					idx := i
 					m.Item(label).Checked(a.themeModeSig.Peek() == idx).OnClick(func() {
-						a.themeModeSig.Set(idx)
+						a.setThemeMode(idx)
 					})
 				}
 			})
@@ -711,13 +739,20 @@ func (a *app) zoomedPreviewEdge(p photo, base int) int {
 	if p.Meta.Width > 0 && p.Meta.Height > 0 {
 		maxSourceEdge = min(max(p.Meta.Width, p.Meta.Height), maxEdge)
 	}
+	if p.isRaw() {
+		if rawMax := rawIndexMaxPreviewEdge(p.Path); rawMax > 0 {
+			if maxSourceEdge == 0 || rawMax < maxSourceEdge {
+				maxSourceEdge = rawMax
+			}
+		}
+	}
 	target := int(float32(base) * factor)
 	if maxSourceEdge > 0 {
 		target = min(target, maxSourceEdge)
 	} else {
 		target = min(target, maxEdge)
 	}
-	return imageEdgeBucket(target)
+	return max(base, imageEdgeBucket(target))
 }
 
 func (a *app) preloadFullResolution(p photo, currentEdge int) {
@@ -729,14 +764,26 @@ func (a *app) preloadFullResolution(p photo, currentEdge int) {
 	if p.Meta.Width > 0 && p.Meta.Height > 0 {
 		target = min(max(p.Meta.Width, p.Meta.Height), maxEdge)
 	}
-	target = imageEdgeBucket(target)
-	if target > currentEdge {
-		a.preloadFullImage(p, target)
+	if p.isRaw() {
+		if rawMax := rawIndexMaxPreviewEdge(p.Path); rawMax > 0 {
+			target = min(target, rawMax)
+		}
 	}
+	target = imageEdgeBucket(target)
+	if target <= currentEdge {
+		return
+	}
+	// Avoid thrashing small preview caches with a single massive full-res RGBA
+	// bitmap during normal flipping; users zooming in still decode on demand.
+	estBytes := int64(target) * int64(target) * 3
+	if estBytes > a.previewCacheBudget()*45/100 {
+		return
+	}
+	a.preloadFullImage(p, target)
 }
 
 func (a *app) preloadAdjacent(items []photo, idx, edge int) {
-	radius := platformPreloadRadius()
+	radius := a.preloadRadius()
 	var keep []photo
 	currentPath := ""
 	if idx >= 0 && idx < len(items) {
@@ -1055,6 +1102,67 @@ func (a *app) folderBrowserSheet() {
 			})
 		})
 	})
+}
+
+func (a *app) settingsContent() {
+	opts := platformCacheBudgetOptionsMB()
+	labels := make([]string, len(opts))
+	for i, mb := range opts {
+		labels[i] = formatCacheBudgetMB(mb)
+	}
+	cacheIdx := ui.NewSignal(a.cacheBudgetOptionIndex())
+	ui.Watch(cacheIdx.Get, func(idx, _ int) {
+		if idx >= 0 && idx < len(opts) {
+			a.setCacheBudgetMB(opts[idx])
+		}
+	})
+	themeIdx := ui.NewSignal(a.themeModeSig.Peek())
+	ui.Watch(themeIdx.Get, func(idx, _ int) {
+		a.setThemeMode(idx)
+	})
+
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Text("设置").Style(s.FontSize(16), s.FontWeight(s.Medium), s.Grow(1))
+		ui.Button("关闭").OnClick(func() { a.settingsOpenSig.Set(false) })
+	})
+	ui.Divider()
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		ui.Text("内存缓存上限").Style(s.FontSize(13), s.FontWeight(s.Medium))
+		ui.Text("用于常驻单图预览与相邻翻页预加载；调大后可缓存更多高像素 NEF / RAW，并自动扩展前后预加载张数。").
+			Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxLines(3))
+		ui.Segmented(cacheIdx, labels...).FillEqually().Label("内存缓存上限")
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(func() string {
+				_ = a.cacheStatsRevSig.Get()
+				mb := normalizeCacheBudgetMB(a.cacheBudgetMBSig.Get())
+				previewUsed := a.cacheBytes[1]
+				thumbUsed := a.cacheBytes[0]
+				radius := platformPreloadRadiusForBudgetMB(mb)
+				return fmt.Sprintf("已用 %s（大图 %s · 缩略图 %s）· 前后预加载各 %d 张",
+					formatBytes(previewUsed+thumbUsed), formatBytes(previewUsed), formatBytes(thumbUsed), radius)
+			}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0), s.MaxLines(2))
+			ui.Button("清空缓存").OnClick(a.clearImageCache)
+		})
+	})
+
+	ui.Divider()
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		ui.Text("外观").Style(s.FontSize(13), s.FontWeight(s.Medium))
+		ui.Segmented(themeIdx, "深色", "浅色", "跟随系统").FillEqually().Label("外观")
+	})
+
+	if a.checkForUpdates != nil {
+		ui.Divider()
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text("软件更新").Style(s.FontSize(13), s.FontWeight(s.Medium), s.Grow(1))
+			ui.Button("检查更新…").OnClick(func() {
+				a.settingsOpenSig.Set(false)
+				a.checkForUpdates()
+			})
+		})
+	}
 }
 
 func exposureStat(label, value string) {

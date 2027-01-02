@@ -46,7 +46,7 @@ func TestFilterRefreshKeepsReadyCacheAndCancelsOldQueue(t *testing.T) {
 	}
 }
 
-func jpegFixture(t *testing.T, w, h int) []byte {
+func jpegFixture(t testing.TB, w, h int) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	if err := jpeg.Encode(&b, image.NewRGBA(image.Rect(0, 0, w, h)), nil); err != nil {
@@ -256,13 +256,32 @@ func TestCorruptImageAndHeaderAreRecoverable(t *testing.T) {
 }
 func TestImageCacheEvictsOldEntries(t *testing.T) {
 	a := newApp()
+	budget := a.previewCacheBudget()
+	each := budget/2 + (16 << 20)
 	oldest := imageKey{path: "old", large: true}
 	newest := imageKey{path: "new", large: true}
-	a.images[oldest] = &imageEntry{used: 1, bytes: 100 << 20}
-	a.images[newest] = &imageEntry{used: 2, bytes: 100 << 20}
+	a.images[oldest] = &imageEntry{used: 1, bytes: each}
+	a.images[newest] = &imageEntry{used: 2, bytes: each}
 	a.trimImages(true, newest)
 	if a.images[oldest] != nil || a.images[newest] == nil {
 		t.Fatal("preview memory budget did not keep the newest image")
+	}
+
+	// Stale full-resolution entries of other photos must be evicted before
+	// lightweight adjacent viewport previews to avoid flipping cache thrash.
+	b := newApp()
+	b.selectedPathSig.Set("current.nef")
+	bBudget := b.previewCacheBudget()
+	adj := imageKey{path: "adj.nef", large: true, edge: 2048}
+	staleFull := imageKey{path: "other.nef", large: true, edge: 8192}
+	cur := imageKey{path: "current.nef", large: true, edge: 2048}
+	b.putImage(adj, &imageEntry{bytes: bBudget / 4})
+	b.putImage(staleFull, &imageEntry{full: true, bytes: bBudget / 2})
+	b.putImage(cur, &imageEntry{bytes: bBudget / 2})
+	b.trimImages(true, cur)
+	if b.images[staleFull] != nil || b.images[adj] == nil || b.images[cur] == nil {
+		t.Fatalf("anti-thrash eviction failed: staleFull=%v adj=%v cur=%v",
+			b.images[staleFull] != nil, b.images[adj] != nil, b.images[cur] != nil)
 	}
 }
 
@@ -929,14 +948,15 @@ func TestNaturalCompareAndPerPathSignalIsolation(t *testing.T) {
 
 	// Verify O(1) LRU promotes touched entry and per-path signal is isolated.
 	a := newApp()
+	each := a.previewCacheBudget()*4/10 + (8 << 20)
 	k1 := imageKey{path: "a.jpg", large: true, edge: 2048}
 	k2 := imageKey{path: "b.jpg", large: true, edge: 2048}
 	k3 := imageKey{path: "c.jpg", large: true, edge: 2048}
-	a.putImage(k1, &imageEntry{bytes: 90 << 20})
-	a.putImage(k2, &imageEntry{bytes: 90 << 20})
+	a.putImage(k1, &imageEntry{bytes: each})
+	a.putImage(k2, &imageEntry{bytes: each})
 	// Touch k1 so k2 becomes the LRU tail.
 	a.touchImageEntry(a.images[k1])
-	a.putImage(k3, &imageEntry{bytes: 90 << 20})
+	a.putImage(k3, &imageEntry{bytes: each})
 	a.trimImages(true, k3)
 	if a.images[k2] != nil || a.images[k1] == nil || a.images[k3] == nil {
 		t.Fatalf("LRU eviction evicted wrong entry: k1=%v k2=%v k3=%v", a.images[k1] != nil, a.images[k2] != nil, a.images[k3] != nil)
@@ -948,4 +968,512 @@ func TestNaturalCompareAndPerPathSignalIsolation(t *testing.T) {
 	if sigA.Peek() != 1 || sigB.Peek() != 0 {
 		t.Fatalf("per-path signal leaked: sigA=%d sigB=%d", sigA.Peek(), sigB.Peek())
 	}
+}
+
+func TestAllRawFormatsFastPreviewBeyondHeaderLimit(t *testing.T) {
+	dir := t.TempDir()
+	globalRawIndex.clear()
+
+	// 1. Realistic Nikon NEF: distant ExifIFD + MakerNote Type-3 PreviewIFD (640x426),
+	//    distant SubIFD mid (1620x1080) & full (3200x2134), and sensor SubIFD (8256x5504),
+	//    all placed past the 256 KiB header read limit.
+	nefPath := filepath.Join(dir, "nikon_z8.nef")
+	if err := os.WriteFile(nefPath, makeRealisticNikonNEF(t, 2<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	thumbBytes, meta, hasMeta, ok := fastRawPreview(context.Background(), nefPath, ".nef", thumbnailEdge)
+	if !ok || !hasMeta {
+		t.Fatalf("Nikon NEF fastRawPreview thumb failed: ok=%v hasMeta=%v", ok, hasMeta)
+	}
+	if meta.Orientation != 6 || meta.Width != 8256 || meta.Height != 5504 || meta.ISO != "ISO 800" {
+		t.Fatalf("Nikon NEF distant EXIF/SubIFD meta = %+v, want Ori=6 8256x5504 ISO 800", meta)
+	}
+	if w, h, dok := jpegDimensions(thumbBytes); !dok || w != 640 || h != 426 {
+		t.Fatalf("Nikon NEF thumb preview = %dx%d (ok=%v), want MakerNote 640x426", w, h, dok)
+	}
+	midBytes, _, _, ok := fastRawPreview(context.Background(), nefPath, ".nef", 1536)
+	if !ok {
+		t.Fatal("Nikon NEF mid preview failed")
+	}
+	if w, h, dok := jpegDimensions(midBytes); !dok || w != 1620 || h != 1080 {
+		t.Fatalf("Nikon NEF mid preview = %dx%d (ok=%v), want 1620x1080", w, h, dok)
+	}
+	fullBytes, _, _, ok := fastRawPreview(context.Background(), nefPath, ".nef", 4096)
+	if !ok {
+		t.Fatal("Nikon NEF full preview failed")
+	}
+	if w, h, dok := jpegDimensions(fullBytes); !dok || w != 3200 || h != 2134 {
+		t.Fatalf("Nikon NEF full preview = %dx%d (ok=%v), want 3200x2134", w, h, dok)
+	}
+	if gotMax := rawIndexMaxPreviewEdge(nefPath); gotMax != 3200 {
+		t.Fatalf("rawIndexMaxPreviewEdge = %d, want 3200", gotMax)
+	}
+	// Cached metadata lookup via readPhotoMetadata should return the distant EXIF too.
+	if cachedMeta, err := readPhotoMetadata(nefPath, ".nef"); err != nil || cachedMeta.Width != 8256 || cachedMeta.ISO != "ISO 800" {
+		t.Fatalf("readPhotoMetadata cached NEF = %+v, err=%v", cachedMeta, err)
+	}
+
+	// 2. Olympus ORF with MakerNote ("OLYMPUS\x00II") -> CameraSettings (0x2020) -> 0x0101/0x0102
+	//    pointing past 256 KiB.
+	orfPath := filepath.Join(dir, "om1.orf")
+	if err := os.WriteFile(orfPath, makeRealisticOlympusORF(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orfBytes, _, _, ok := fastRawPreview(context.Background(), orfPath, ".orf", 2048)
+	if !ok {
+		t.Fatal("Olympus ORF MakerNote preview failed")
+	}
+	if w, h, dok := jpegDimensions(orfBytes); !dok || w != 1600 || h != 1200 {
+		t.Fatalf("Olympus ORF preview = %dx%d (ok=%v), want 1600x1200", w, h, dok)
+	}
+
+	// 3. Canon CR3 with THMB (160x120), PRVW (1620x1080), AND full-res moov/trak JPEG (2800x1866)
+	//    inside a large mdat.
+	cr3Path := filepath.Join(dir, "canon_r5.cr3")
+	if err := os.WriteFile(cr3Path, makeRealisticCanonCR3(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cr3Full, cr3Meta, _, ok := fastRawPreview(context.Background(), cr3Path, ".cr3", 2560)
+	if !ok || cr3Meta.Orientation != 6 {
+		t.Fatalf("Canon CR3 trak full preview failed: ok=%v meta=%+v", ok, cr3Meta)
+	}
+	if w, h, dok := jpegDimensions(cr3Full); !dok || w != 2800 || h != 1866 {
+		t.Fatalf("Canon CR3 full preview = %dx%d (ok=%v), want trak 2800x1866", w, h, dok)
+	}
+	cr3Mid, _, _, ok := fastRawPreview(context.Background(), cr3Path, ".cr3", 1536)
+	if !ok {
+		t.Fatal("Canon CR3 PRVW preview failed")
+	}
+	if w, h, dok := jpegDimensions(cr3Mid); !dok || w != 1620 || h != 1080 {
+		t.Fatalf("Canon CR3 mid preview = %dx%d (ok=%v), want PRVW 1620x1080", w, h, dok)
+	}
+
+	// 4. Fuji RAF with large (>300 KiB) main JPEG carrying an embedded 160x120 EXIF IFD1 thumbnail.
+	rafPath := filepath.Join(dir, "fuji_xt5.raf")
+	if err := os.WriteFile(rafPath, makeRealisticFujiRAFWithExifThumb(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rafThumb, rafMeta, _, ifd1Ori, ok := fastRawPreviewWithInfo(context.Background(), rafPath, ".raf", thumbnailEdge)
+	if !ok || rafMeta.Orientation != 6 {
+		t.Fatalf("Fuji RAF embedded EXIF thumb failed: ok=%v meta=%+v", ok, rafMeta)
+	}
+	if w, h, dok := jpegDimensions(rafThumb); !dok || w != 160 || h != 120 {
+		t.Fatalf("Fuji RAF thumb = %dx%d (ok=%v), want embedded EXIF 160x120", w, h, dok)
+	}
+	_ = ifd1Ori
+	rafLarge, _, _, ok := fastRawPreview(context.Background(), rafPath, ".raf", 2048)
+	if !ok {
+		t.Fatal("Fuji RAF large preview failed")
+	}
+	if w, h, dok := jpegDimensions(rafLarge); !dok || w != 2400 || h != 1600 {
+		t.Fatalf("Fuji RAF large = %dx%d (ok=%v), want 2400x1600", w, h, dok)
+	}
+
+	// 5. Corrupt cyclic TIFF / MakerNote pointers must terminate cleanly without panic.
+	cyclic := make([]byte, 512)
+	copy(cyclic[0:2], "II")
+	binary.LittleEndian.PutUint16(cyclic[2:4], 42)
+	binary.LittleEndian.PutUint32(cyclic[4:8], 8)
+	binary.LittleEndian.PutUint16(cyclic[8:10], 2)
+	// SubIFD pointing back to IFD0 (cycle)
+	binary.LittleEndian.PutUint16(cyclic[10:12], 0x014a)
+	binary.LittleEndian.PutUint16(cyclic[12:14], 4)
+	binary.LittleEndian.PutUint32(cyclic[14:18], 1)
+	binary.LittleEndian.PutUint32(cyclic[18:22], 8)
+	// MakerNote pointing out of bounds
+	binary.LittleEndian.PutUint16(cyclic[22:24], 0x927c)
+	binary.LittleEndian.PutUint16(cyclic[24:26], 7)
+	binary.LittleEndian.PutUint32(cyclic[26:30], 0xffffffff)
+	binary.LittleEndian.PutUint32(cyclic[30:34], 0xffffff00)
+	// next IFD pointing back to 8 (cycle)
+	binary.LittleEndian.PutUint32(cyclic[34:38], 8)
+	cycPath := filepath.Join(dir, "cyclic.nef")
+	if err := os.WriteFile(cycPath, cyclic, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, ok := fastRawPreview(context.Background(), cycPath, ".nef", 2048); ok {
+		t.Fatal("cyclic corrupt NEF unexpectedly succeeded")
+	}
+}
+
+// makeRealisticNikonNEF constructs a Nikon NEF layout whose MakerNote PreviewIFD
+// (640x426), ExifIFD (ISO 800), mid SubIFD (1620x1080), full SubIFD (3200x2134),
+// and sensor SubIFD (8256x5504) all sit past the 256 KiB prefix read limit.
+func makeRealisticNikonNEF(tb testing.TB, padSensorBytes int) []byte {
+	tb.Helper()
+	thumbJPG := jpegFixture(tb, 640, 426)
+	midJPG := jpegFixture(tb, 1620, 1080)
+	fullJPG := jpegFixture(tb, 3200, 2134)
+
+	var buf bytes.Buffer
+	writeU16 := func(v uint16) { _ = binary.Write(&buf, binary.LittleEndian, v) }
+	writeU32 := func(v uint32) { _ = binary.Write(&buf, binary.LittleEndian, v) }
+	patchU32 := func(b []byte, off int, v uint32) { binary.LittleEndian.PutUint32(b[off:off+4], v) }
+
+	// TIFF header
+	buf.WriteString("II")
+	writeU16(42)
+	writeU32(8)
+
+	// IFD0: 5 entries (uncompressed 160x120 thumb + Orientation=6 + SubIFDs[3] + ExifIFD)
+	writeU16(5)
+	// 0x0100 Width = 160
+	writeU16(0x0100)
+	writeU16(4)
+	writeU32(1)
+	writeU32(160)
+	// 0x0101 Height = 120
+	writeU16(0x0101)
+	writeU16(4)
+	writeU32(1)
+	writeU32(120)
+	// 0x0112 Orientation = 6
+	writeU16(0x0112)
+	writeU16(3)
+	writeU32(1)
+	writeU32(6)
+	// 0x014a SubIFDs (3 entries)
+	writeU16(0x014a)
+	writeU16(4)
+	writeU32(3)
+	subIFDsArrPatch := buf.Len()
+	writeU32(0)
+	// 0x8769 ExifIFD
+	writeU16(0x8769)
+	writeU16(4)
+	writeU32(1)
+	exifIFDPatch := buf.Len()
+	writeU32(0)
+	// next IFD = 0
+	writeU32(0)
+
+	// SubIFDs array (3 offsets) right after IFD0
+	subIFDsArrOff := uint32(buf.Len())
+	subMidPatch := buf.Len()
+	writeU32(0)
+	subFullPatch := buf.Len()
+	writeU32(0)
+	subSensorPatch := buf.Len()
+	writeU32(0)
+
+	// Push ExifIFD, MakerNote, and all SubIFDs well past 256 KiB (300 KiB).
+	if pad := (300 << 10) - buf.Len(); pad > 0 {
+		buf.Write(make([]byte, pad))
+	}
+
+	// ExifIFD at 300 KiB: ISO 800 + Nikon Type-3 MakerNote
+	exifIFDOff := uint32(buf.Len())
+	writeU16(2)
+	writeU16(0x8827)
+	writeU16(3)
+	writeU32(1)
+	writeU32(800)
+	writeU16(0x927c)
+	writeU16(7)
+	makerLenPatch := buf.Len()
+	writeU32(0)
+	makerOffPatch := buf.Len()
+	writeU32(0)
+	writeU32(0)
+
+	// Nikon Type-3 MakerNote ("Nikon\x00\x02\x10\x00\x00" + mini-TIFF + PreviewIFD 0x0011 + thumbJPG)
+	makerOff := uint32(buf.Len())
+	buf.Write([]byte("Nikon\x00\x02\x10\x00\x00"))
+	makerBase := buf.Len()
+	// Inner TIFF header
+	buf.WriteString("II")
+	writeU16(42)
+	writeU32(8) // inner IFD at base+8
+	// Inner MakerNote IFD: 1 entry (0x0011 NikonPreviewIFD)
+	writeU16(1)
+	writeU16(0x0011)
+	writeU16(4)
+	writeU32(1)
+	prevIFDRelPatch := buf.Len()
+	writeU32(0)
+	writeU32(0)
+	// NikonPreviewIFD
+	prevIFDRel := uint32(buf.Len() - makerBase)
+	writeU16(2)
+	writeU16(0x0201)
+	writeU16(4)
+	writeU32(1)
+	prevStartRelPatch := buf.Len()
+	writeU32(0)
+	writeU16(0x0202)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(thumbJPG)))
+	writeU32(0)
+	prevStartRel := uint32(buf.Len() - makerBase)
+	buf.Write(thumbJPG)
+	makerLen := uint32(buf.Len()) - makerOff
+
+	// SubIFD[0]: 1620x1080 mid JPEG preview
+	subMidOff := uint32(buf.Len())
+	writeU16(2)
+	writeU16(0x0201)
+	writeU16(4)
+	writeU32(1)
+	midOffPatch := buf.Len()
+	writeU32(0)
+	writeU16(0x0202)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(midJPG)))
+	writeU32(0)
+	midOff := uint32(buf.Len())
+	buf.Write(midJPG)
+
+	// SubIFD[1]: 3200x2134 full JPEG preview
+	subFullOff := uint32(buf.Len())
+	writeU16(2)
+	writeU16(0x0201)
+	writeU16(4)
+	writeU32(1)
+	fullOffPatch := buf.Len()
+	writeU32(0)
+	writeU16(0x0202)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(fullJPG)))
+	writeU32(0)
+	fullOff := uint32(buf.Len())
+	buf.Write(fullJPG)
+
+	// SubIFD[2]: 8256x5504 Bayer sensor metadata (Compression=34713, not JPEG)
+	subSensorOff := uint32(buf.Len())
+	writeU16(3)
+	writeU16(0x0100)
+	writeU16(4)
+	writeU32(1)
+	writeU32(8256)
+	writeU16(0x0101)
+	writeU16(4)
+	writeU32(1)
+	writeU32(5504)
+	writeU16(0x0103)
+	writeU16(3)
+	writeU32(1)
+	writeU32(34713)
+	writeU32(0)
+
+	// Simulated Bayer sensor payload at the tail
+	if padSensorBytes > 0 {
+		buf.Write(make([]byte, padSensorBytes))
+	}
+
+	out := buf.Bytes()
+	patchU32(out, subIFDsArrPatch, subIFDsArrOff)
+	patchU32(out, exifIFDPatch, exifIFDOff)
+	patchU32(out, subMidPatch, subMidOff)
+	patchU32(out, subFullPatch, subFullOff)
+	patchU32(out, subSensorPatch, subSensorOff)
+	patchU32(out, makerLenPatch, makerLen)
+	patchU32(out, makerOffPatch, makerOff)
+	patchU32(out, prevIFDRelPatch, prevIFDRel)
+	patchU32(out, prevStartRelPatch, prevStartRel)
+	patchU32(out, midOffPatch, midOff)
+	patchU32(out, fullOffPatch, fullOff)
+	return out
+}
+
+func makeRealisticOlympusORF(tb testing.TB) []byte {
+	tb.Helper()
+	prevJPG := jpegFixture(tb, 1600, 1200)
+	var buf bytes.Buffer
+	writeU16 := func(v uint16) { _ = binary.Write(&buf, binary.LittleEndian, v) }
+	writeU32 := func(v uint32) { _ = binary.Write(&buf, binary.LittleEndian, v) }
+	patchU32 := func(b []byte, off int, v uint32) { binary.LittleEndian.PutUint32(b[off:off+4], v) }
+
+	// Olympus ORF header ("II", 0x4f52 "RO", IFD0 at 8)
+	buf.WriteString("II")
+	writeU16(0x4f52)
+	writeU32(8)
+
+	// IFD0: 1 entry (ExifIFD)
+	writeU16(1)
+	writeU16(0x8769)
+	writeU16(4)
+	writeU32(1)
+	exifPatch := buf.Len()
+	writeU32(0)
+	writeU32(0)
+
+	// ExifIFD: 1 entry (MakerNote 0x927c)
+	exifOff := uint32(buf.Len())
+	writeU16(1)
+	writeU16(0x927c)
+	writeU16(7)
+	makerLenPatch := buf.Len()
+	writeU32(0)
+	makerOffPatch := buf.Len()
+	writeU32(0)
+	writeU32(0)
+
+	// Olympus MakerNote v2 ("OLYMPUS\x00II\x03\x00" + IFD at +12)
+	makerOff := uint32(buf.Len())
+	buf.Write([]byte("OLYMPUS\x00II\x03\x00"))
+	writeU16(1)
+	writeU16(0x2020)
+	writeU16(4)
+	writeU32(1)
+	csRelPatch := buf.Len()
+	writeU32(0)
+	writeU32(0)
+
+	// CameraSettings sub-IFD (0x0101 PreviewImageStart, 0x0102 PreviewImageLength)
+	csRel := uint32(buf.Len()) - makerOff
+	writeU16(2)
+	writeU16(0x0101)
+	writeU16(4)
+	writeU32(1)
+	prevStartPatch := buf.Len()
+	writeU32(0)
+	writeU16(0x0102)
+	writeU16(4)
+	writeU32(1)
+	writeU32(uint32(len(prevJPG)))
+	writeU32(0)
+
+	// Place actual preview past 256 KiB
+	if pad := (300 << 10) - buf.Len(); pad > 0 {
+		buf.Write(make([]byte, pad))
+	}
+	prevAbs := uint32(buf.Len())
+	buf.Write(prevJPG)
+	makerLen := uint32(buf.Len()) - makerOff
+
+	out := buf.Bytes()
+	patchU32(out, exifPatch, exifOff)
+	patchU32(out, makerOffPatch, makerOff)
+	patchU32(out, makerLenPatch, makerLen)
+	patchU32(out, csRelPatch, csRel)
+	patchU32(out, prevStartPatch, prevAbs-makerOff)
+	return out
+}
+
+func makeRealisticCanonCR3(tb testing.TB) []byte {
+	tb.Helper()
+	thmbJPG := jpegFixture(tb, 160, 120)
+	prvwJPG := jpegFixture(tb, 1620, 1080)
+	fullJPG := jpegFixture(tb, 2800, 1866)
+	box := func(typ string, payload []byte) []byte {
+		b := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(b[0:4], uint32(len(b)))
+		copy(b[4:8], typ)
+		copy(b[8:], payload)
+		return b
+	}
+
+	// Build CMT1 TIFF with Orientation=6
+	var cmt1 bytes.Buffer
+	cmt1.WriteString("II")
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(8))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(0x0112))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint16(3))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(6))
+	_ = binary.Write(&cmt1, binary.LittleEndian, uint32(0))
+
+	ftyp := box("ftyp", []byte("crx \x00\x00\x00\x01crx "))
+	thmbBox := box("THMB", append(make([]byte, 16), thmbJPG...))
+	cmt1Box := box("CMT1", cmt1.Bytes())
+	canonUUID := box("uuid", append(append(append([]byte(nil), cr3CanonUUID...), thmbBox...), cmt1Box...))
+
+	prvwUUID := box("uuid", append(append([]byte(nil), cr3PreviewUUID...), box("PRVW", append(make([]byte, 16), prvwJPG...))...))
+
+	// Build trak with placeholder stco; we patch exact mdat offset after measuring sizes.
+	stszPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(stszPayload[4:8], uint32(len(fullJPG)))
+	binary.BigEndian.PutUint32(stszPayload[8:12], 1)
+	stcoPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(stcoPayload[4:8], 1)
+	makeTrak := func(chunkOff uint32) []byte {
+		binary.BigEndian.PutUint32(stcoPayload[8:12], chunkOff)
+		stbl := box("stbl", append(box("stsz", stszPayload), box("stco", stcoPayload)...))
+		return box("trak", box("mdia", box("minf", stbl)))
+	}
+
+	// Compute offset of fullJPG inside mdat (after 1 MiB of leading padding).
+	moovDummy := box("moov", append(append([]byte(nil), canonUUID...), makeTrak(0)...))
+	mdatHeaderStart := len(ftyp) + len(moovDummy) + len(prvwUUID)
+	mdatPad := 512 << 10
+	fullOff := uint32(mdatHeaderStart + 8 + mdatPad)
+
+	moov := box("moov", append(append([]byte(nil), canonUUID...), makeTrak(fullOff)...))
+	mdatPayload := make([]byte, mdatPad+len(fullJPG)+(512<<10))
+	copy(mdatPayload[mdatPad:], fullJPG)
+	mdat := box("mdat", mdatPayload)
+
+	var out []byte
+	out = append(out, ftyp...)
+	out = append(out, moov...)
+	out = append(out, prvwUUID...)
+	out = append(out, mdat...)
+	return out
+}
+
+func makeRealisticFujiRAFWithExifThumb(tb testing.TB) []byte {
+	tb.Helper()
+	// Build a 2400x1600 JPEG with noisy pixels so its encoded size exceeds 256 KiB,
+	// with an APP1 EXIF IFD0 (Orientation=6) + IFD1 (160x120 thumbnail).
+	thumb := jpegFixture(tb, 160, 120)
+	img := image.NewRGBA(image.Rect(0, 0, 2400, 1600))
+	for y := 0; y < 1600; y++ {
+		for x := 0; x < 2400; x++ {
+			off := img.PixOffset(x, y)
+			img.Pix[off] = uint8((x*17 ^ y*31) & 0xff)
+			img.Pix[off+1] = uint8((x*23 + y*13) & 0xff)
+			img.Pix[off+2] = uint8((x*7 ^ y*19) & 0xff)
+			img.Pix[off+3] = 255
+		}
+	}
+	var mainBuf bytes.Buffer
+	if err := jpeg.Encode(&mainBuf, img, &jpeg.Options{Quality: 95}); err != nil {
+		tb.Fatal(err)
+	}
+	mainRaw := mainBuf.Bytes()
+
+	// Build APP1 Exif with IFD0 (Orientation=6) -> IFD1 (thumb)
+	var tiff bytes.Buffer
+	tiff.WriteString("II")
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(8))
+	// IFD0: 1 entry (Orientation=6), next=26
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0112))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(3))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(6))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(26))
+	// IFD1 at 26: 2 entries (0x0201, 0x0202), thumb starts at 26+2+24+4=56
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0201))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(4))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(56))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0202))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(4))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(len(thumb)))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(0))
+	tiff.Write(thumb)
+
+	app1Payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	app1 := make([]byte, 4+len(app1Payload))
+	app1[0], app1[1] = 0xff, 0xe1
+	binary.BigEndian.PutUint16(app1[2:4], uint16(len(app1Payload)+2))
+	copy(app1[4:], app1Payload)
+
+	embJPEG := append(append([]byte{0xff, 0xd8}, app1...), mainRaw[2:]...)
+	raf := make([]byte, 128)
+	copy(raf, "FUJIFILMCCD-RAW ")
+	binary.BigEndian.PutUint32(raf[84:88], 128)
+	binary.BigEndian.PutUint32(raf[88:92], uint32(len(embJPEG)))
+	raf = append(raf, embJPEG...)
+	raf = append(raf, make([]byte, 512<<10)...)
+	return raf
 }

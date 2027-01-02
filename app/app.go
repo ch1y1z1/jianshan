@@ -29,7 +29,10 @@ type app struct {
 	modeSig              *ui.Signal[viewMode]
 	infoOpenSig          *ui.Signal[bool]
 	toolsOpenSig         *ui.Signal[bool]
+	settingsOpenSig      *ui.Signal[bool]
 	filterOpenSig        *ui.Signal[bool]
+	cacheBudgetMBSig     *ui.Signal[int]
+	cacheStatsRevSig     *ui.Signal[uint64]
 	infoPercentSig       *ui.Signal[float32]
 	gridSizeSig          *ui.Signal[float32]
 	filterQuerySig       *ui.Signal[string]
@@ -108,7 +111,10 @@ func newApp() *app {
 		modeSig:              ui.NewSignal(viewSingle),
 		infoOpenSig:          ui.NewSignal(platformDefaultInfoOpen()),
 		toolsOpenSig:         ui.NewSignal(false),
+		settingsOpenSig:      ui.NewSignal(false),
 		filterOpenSig:        ui.NewSignal(false),
+		cacheBudgetMBSig:     ui.NewSignal(platformDefaultCacheBudgetMB()),
+		cacheStatsRevSig:     ui.NewSignal(uint64(0)),
 		infoPercentSig:       ui.NewSignal(float32(23)),
 		gridSizeSig:          ui.NewSignal(defaultGridSize),
 		filterQuerySig:       ui.NewSignal(""),

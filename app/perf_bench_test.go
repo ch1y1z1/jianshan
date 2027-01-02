@@ -376,3 +376,84 @@ func BenchmarkOrientRGBA4K(b *testing.B) {
 		_ = orientImage(src, 6)
 	}
 }
+
+// BenchmarkNikonNEF36MB_OldScanVsFastIndex measures a realistic 36 MiB Nikon NEF
+// whose MakerNote PreviewIFD and SubIFDs sit past the 256 KiB header read limit:
+// previously fastRawPreview missed all of them and fell back to embeddedJPEG.
+func BenchmarkNikonNEF36MB_OldFallbackScan(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "Z8_0001.NEF")
+	if err := os.WriteFile(path, makeRealisticNikonNEF(b, 35<<20), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		data, err := embeddedJPEG(context.Background(), path)
+		if err != nil || len(data) == 0 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNikonNEF36MB_FastThumbCold(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "Z8_0001.NEF")
+	if err := os.WriteFile(path, makeRealisticNikonNEF(b, 35<<20), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	p := photo{Path: path, Name: "Z8_0001.NEF", Ext: ".nef"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		globalRawIndex.clear()
+		img, _, _, err := decodePhotoWithMeta(context.Background(), p, thumbnailEdge)
+		if err != nil || img == nil {
+			b.Fatal(err)
+		}
+		_ = ui.NewBitmap(img)
+	}
+}
+
+func BenchmarkNikonNEF36MB_FastThumbCachedIndex(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "Z8_0001.NEF")
+	if err := os.WriteFile(path, makeRealisticNikonNEF(b, 35<<20), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	p := photo{Path: path, Name: "Z8_0001.NEF", Ext: ".nef"}
+	// Prime index cache once.
+	if _, _, _, err := decodePhotoWithMeta(context.Background(), p, thumbnailEdge); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		img, _, _, err := decodePhotoWithMeta(context.Background(), p, thumbnailEdge)
+		if err != nil || img == nil {
+			b.Fatal(err)
+		}
+		_ = ui.NewBitmap(img)
+	}
+}
+
+func BenchmarkNikonNEF36MB_FastPreview2048CachedIndex(b *testing.B) {
+	dir := b.TempDir()
+	path := filepath.Join(dir, "Z8_0001.NEF")
+	if err := os.WriteFile(path, makeRealisticNikonNEF(b, 35<<20), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	p := photo{Path: path, Name: "Z8_0001.NEF", Ext: ".nef"}
+	if _, _, _, err := decodePhotoWithMeta(context.Background(), p, 2048); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		img, _, _, err := decodePhotoWithMeta(context.Background(), p, 2048)
+		if err != nil || img == nil {
+			b.Fatal(err)
+		}
+		_ = ui.NewBitmap(img)
+	}
+}

@@ -168,6 +168,13 @@ func readPhotoMetadata(path, ext string) (metadata, error) {
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(path))
 	}
+	if rawExtensions[ext] {
+		if st, statErr := os.Stat(path); statErr == nil && st.Mode().IsRegular() {
+			if cached, ok := cachedRawMetadata(path, st.Size(), st.ModTime().UnixNano()); ok {
+				return cached, nil
+			}
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return metadata{}, err

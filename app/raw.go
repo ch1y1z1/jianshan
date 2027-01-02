@@ -5,11 +5,24 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+)
+
+const (
+	maxRawPreviewBytes  = 64 << 20
+	maxRawFallbackScan  = 128 << 20
+	maxRawSeekReads     = 96
+	rawIndexCacheLimit  = 4096
+	rawFilePageSize     = 4096
+	rawFilePageSlots    = 4
+	rawMaxProbeBytes    = 16 << 10
+	rawExifThumbMaxRead = 64 << 10
 )
 
 var (
@@ -27,6 +40,8 @@ var (
 			return &b
 		},
 	}
+
+	globalRawIndex = newRawIndexCache(rawIndexCacheLimit)
 )
 
 // jpegDimensions parses the 8-bit baseline/extended/progressive SOF frame
@@ -154,7 +169,7 @@ func jpegThumbnailWithMetaFromData(data []byte) (jpegThumbnail, error) {
 			break
 		}
 		length := int(data[i])<<8 | int(data[i+1])
-		if length < 2 || i+length > len(data) {
+		if length < 2 || length > len(data)-i {
 			break
 		}
 		segment := data[i+2 : i+length]
@@ -176,9 +191,9 @@ func jpegThumbnailWithMetaFromData(data []byte) (jpegThumbnail, error) {
 	return jpegThumbnail{}, errors.New("未找到内嵌 JPEG 缩略图")
 }
 
-func exifJPEGThumbnailInfo(tiff []byte) ([]byte, int, bool) {
+func exifJPEGThumbnailSpan(tiff []byte) (offset, length, ifd1Ori, w, h int, ok bool) {
 	if len(tiff) < 8 || (string(tiff[:2]) != "II" && string(tiff[:2]) != "MM") {
-		return nil, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	little := string(tiff[:2]) == "II"
 	u16 := func(off int) uint16 {
@@ -200,24 +215,23 @@ func exifJPEGThumbnailInfo(tiff []byte) ([]byte, int, bool) {
 		return uint32(tiff[off])<<24 | uint32(tiff[off+1])<<16 | uint32(tiff[off+2])<<8 | uint32(tiff[off+3])
 	}
 	if u16(2) != 42 {
-		return nil, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	ifd := int(u32(4))
 	if ifd < 0 || ifd+2 > len(tiff) {
-		return nil, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	count := int(u16(ifd))
 	nextAt := ifd + 2 + count*12
 	if nextAt+4 > len(tiff) {
-		return nil, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	ifd = int(u32(nextAt)) // IFD1 contains the JPEG thumbnail pointers.
 	if ifd <= 0 || ifd+2 > len(tiff) {
-		return nil, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	count = int(u16(ifd))
-	var offset, length uint32
-	ifd1Ori := 0
+	var offU, lenU uint32
 	for n := 0; n < count; n++ {
 		entry := ifd + 2 + n*12
 		if entry+12 > len(tiff) {
@@ -235,19 +249,28 @@ func exifJPEGThumbnailInfo(tiff []byte) ([]byte, int, bool) {
 		case 0x0112:
 			ifd1Ori = int(val)
 		case 0x0201:
-			offset = val
+			offU = val
 		case 0x0202:
-			length = val
+			lenU = val
 		}
 	}
-	if offset == 0 || length < 16 || uint64(offset)+uint64(length) > uint64(len(tiff)) {
+	if offU == 0 || lenU < 16 || uint64(offU)+uint64(lenU) > uint64(len(tiff)) {
+		return 0, 0, 0, 0, 0, false
+	}
+	thumb := tiff[offU : offU+lenU]
+	tw, th, dok := jpegDimensions(thumb)
+	if !dok || tw < 16 || th < 16 {
+		return 0, 0, 0, 0, 0, false
+	}
+	return int(offU), int(lenU), ifd1Ori, tw, th, true
+}
+
+func exifJPEGThumbnailInfo(tiff []byte) ([]byte, int, bool) {
+	off, length, ifd1Ori, _, _, ok := exifJPEGThumbnailSpan(tiff)
+	if !ok {
 		return nil, 0, false
 	}
-	thumb := tiff[offset : offset+length]
-	if _, _, ok := jpegDimensions(thumb); !ok {
-		return nil, 0, false
-	}
-	return bytes.Clone(thumb), ifd1Ori, true
+	return bytes.Clone(tiff[off : off+length]), ifd1Ori, true
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
@@ -262,153 +285,730 @@ func readLimited(r io.Reader, limit int64) ([]byte, error) {
 }
 
 type rawPreviewCandidate struct {
-	off    int64
-	length int64
-	w, h   int
+	off             int64
+	length          int64
+	w, h            int
+	ifd1Orientation int
+	fromExifThumb   bool
+}
+
+type rawIndexKey struct {
+	path    string
+	size    int64
+	modNano int64
+}
+
+type rawFileIndex struct {
+	meta           metadata
+	hasMeta        bool
+	previews       []rawPreviewCandidate
+	maxPreviewEdge int
+	noFastPath     bool
+}
+
+type rawIndexCall struct {
+	done chan struct{}
+	idx  *rawFileIndex
+	ok   bool
+}
+
+// rawIndexCache caches parsed RAW preview tables and EXIF metadata per
+// (path, size, mtime) so switching from grid -> single -> zoom -> revisit
+// jumps directly to the exact embedded JPEG offset with one ReadAt syscall.
+type rawIndexCache struct {
+	mu       sync.Mutex
+	limit    int
+	entries  map[rawIndexKey]*rawIndexNode
+	byPath   map[string]*rawIndexNode
+	head     *rawIndexNode
+	tail     *rawIndexNode
+	inflight map[rawIndexKey]*rawIndexCall
+}
+
+type rawIndexNode struct {
+	key  rawIndexKey
+	idx  *rawFileIndex
+	prev *rawIndexNode
+	next *rawIndexNode
+}
+
+func newRawIndexCache(limit int) *rawIndexCache {
+	return &rawIndexCache{
+		limit:    max(16, limit),
+		entries:  make(map[rawIndexKey]*rawIndexNode, 256),
+		byPath:   make(map[string]*rawIndexNode, 256),
+		inflight: make(map[rawIndexKey]*rawIndexCall),
+	}
+}
+
+func (c *rawIndexCache) clear() {
+	c.mu.Lock()
+	c.entries = make(map[rawIndexKey]*rawIndexNode, 256)
+	c.byPath = make(map[string]*rawIndexNode, 256)
+	c.head, c.tail = nil, nil
+	c.mu.Unlock()
+}
+
+func (c *rawIndexCache) get(key rawIndexKey) (*rawFileIndex, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	c.moveFrontLocked(n)
+	return n.idx, true
+}
+
+func (c *rawIndexCache) getByPath(path string) (*rawFileIndex, bool) {
+	if path == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.byPath[path]
+	if !ok {
+		return nil, false
+	}
+	c.moveFrontLocked(n)
+	return n.idx, true
+}
+
+func (c *rawIndexCache) put(key rawIndexKey, idx *rawFileIndex) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old, ok := c.entries[key]; ok {
+		old.idx = idx
+		c.moveFrontLocked(old)
+		c.byPath[key.path] = old
+		return
+	}
+	if prevByPath, ok := c.byPath[key.path]; ok && prevByPath.key != key {
+		c.removeLocked(prevByPath)
+	}
+	n := &rawIndexNode{key: key, idx: idx}
+	c.entries[key] = n
+	c.byPath[key.path] = n
+	c.pushFrontLocked(n)
+	for len(c.entries) > c.limit && c.tail != nil {
+		c.removeLocked(c.tail)
+	}
+}
+
+func (c *rawIndexCache) pushFrontLocked(n *rawIndexNode) {
+	n.prev = nil
+	n.next = c.head
+	if c.head != nil {
+		c.head.prev = n
+	} else {
+		c.tail = n
+	}
+	c.head = n
+}
+
+func (c *rawIndexCache) moveFrontLocked(n *rawIndexNode) {
+	if c.head == n {
+		return
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	c.pushFrontLocked(n)
+}
+
+func (c *rawIndexCache) removeLocked(n *rawIndexNode) {
+	delete(c.entries, n.key)
+	if cur := c.byPath[n.key.path]; cur == n {
+		delete(c.byPath, n.key.path)
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev, n.next = nil, nil
+}
+
+func (c *rawIndexCache) getOrBuild(ctx context.Context, key rawIndexKey, build func() (*rawFileIndex, bool)) (*rawFileIndex, bool) {
+	c.mu.Lock()
+	if n, ok := c.entries[key]; ok {
+		c.moveFrontLocked(n)
+		idx := n.idx
+		c.mu.Unlock()
+		return idx, true
+	}
+	if call, waiting := c.inflight[key]; waiting {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.idx, call.ok
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
+	call := &rawIndexCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	idx, ok := build()
+
+	c.mu.Lock()
+	delete(c.inflight, key)
+	if ok && idx != nil {
+		if old, exists := c.entries[key]; exists {
+			old.idx = idx
+			c.moveFrontLocked(old)
+			c.byPath[key.path] = old
+		} else {
+			if prevByPath, exists := c.byPath[key.path]; exists && prevByPath.key != key {
+				c.removeLocked(prevByPath)
+			}
+			n := &rawIndexNode{key: key, idx: idx}
+			c.entries[key] = n
+			c.byPath[key.path] = n
+			c.pushFrontLocked(n)
+			for len(c.entries) > c.limit && c.tail != nil {
+				c.removeLocked(c.tail)
+			}
+		}
+	}
+	call.idx, call.ok = idx, ok
+	close(call.done)
+	c.mu.Unlock()
+	return idx, ok
+}
+
+func rawIndexMaxPreviewEdge(path string) int {
+	idx, ok := globalRawIndex.getByPath(path)
+	if !ok || idx == nil {
+		return 0
+	}
+	return idx.maxPreviewEdge
+}
+
+func cachedRawMetadata(path string, size int64, modNano int64) (metadata, bool) {
+	idx, ok := globalRawIndex.get(rawIndexKey{path: path, size: size, modNano: modNano})
+	if !ok || idx == nil || !idx.hasMeta {
+		return metadata{}, false
+	}
+	return idx.meta, true
+}
+
+// rawFileReader provides bounded random-access reads over an open RAW file,
+// serving bytes inside the initial 256 KiB prefix from RAM with zero syscalls
+// and caching up to four 4 KiB pages for distant SubIFDs / MakerNotes / CR3 boxes.
+type rawFileReader struct {
+	f        *os.File
+	fileSize int64
+	prefix   []byte
+	reads    int
+	nextSlot int
+	pages    [rawFilePageSlots]rawFilePage
+}
+
+type rawFilePage struct {
+	off int64
+	n   int
+	buf [rawFilePageSize]byte
+}
+
+func newRawFileReader(f *os.File, fileSize int64, prefix []byte) *rawFileReader {
+	return &rawFileReader{f: f, fileSize: fileSize, prefix: prefix}
+}
+
+func (r *rawFileReader) readSlice(off int64, n int) ([]byte, bool) {
+	if off < 0 || n <= 0 || n > rawExifThumbMaxRead || off > r.fileSize || int64(n) > r.fileSize-off {
+		return nil, false
+	}
+	if off+int64(n) <= int64(len(r.prefix)) {
+		return r.prefix[off : off+int64(n)], true
+	}
+	for i := range r.pages {
+		p := &r.pages[i]
+		if p.n > 0 && off >= p.off && off+int64(n) <= p.off+int64(p.n) {
+			start := off - p.off
+			return p.buf[start : start+int64(n)], true
+		}
+	}
+	if r.reads >= maxRawSeekReads {
+		return nil, false
+	}
+	r.reads++
+	if n <= rawFilePageSize {
+		slot := &r.pages[r.nextSlot]
+		r.nextSlot = (r.nextSlot + 1) % rawFilePageSlots
+		readLen := int(min(int64(rawFilePageSize), r.fileSize-off))
+		got, err := r.f.ReadAt(slot.buf[:readLen], off)
+		if got < n || (err != nil && !errors.Is(err, io.EOF)) {
+			slot.n = 0
+			return nil, false
+		}
+		slot.off = off
+		slot.n = got
+		return slot.buf[:n], true
+	}
+	buf := make([]byte, n)
+	got, err := r.f.ReadAt(buf, off)
+	if got < n || (err != nil && !errors.Is(err, io.EOF)) {
+		return nil, false
+	}
+	return buf, true
+}
+
+// readStable copies slices that originate from the rolling page cache so nested
+// reads can never alias an earlier IFD table buffer.
+func (r *rawFileReader) readStable(off int64, n int) ([]byte, bool) {
+	s, ok := r.readSlice(off, n)
+	if !ok {
+		return nil, false
+	}
+	if off+int64(n) <= int64(len(r.prefix)) {
+		return s, true
+	}
+	return bytes.Clone(s), true
+}
+
+func (r *rawFileReader) startsWithSOI(off int64) bool {
+	b, ok := r.readSlice(off, 2)
+	return ok && b[0] == 0xff && b[1] == 0xd8
+}
+
+func (r *rawFileReader) u16At(off int64, little bool) (uint16, bool) {
+	b, ok := r.readSlice(off, 2)
+	if !ok {
+		return 0, false
+	}
+	if little {
+		return binary.LittleEndian.Uint16(b), true
+	}
+	return binary.BigEndian.Uint16(b), true
+}
+
+func (r *rawFileReader) u32At(off int64, little bool) (uint32, bool) {
+	b, ok := r.readSlice(off, 4)
+	if !ok {
+		return 0, false
+	}
+	if little {
+		return binary.LittleEndian.Uint32(b), true
+	}
+	return binary.BigEndian.Uint32(b), true
+}
+
+func (r *rawFileReader) asciiAt(off int64, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	b, ok := r.readSlice(off, min(n, 256))
+	if !ok {
+		return ""
+	}
+	return strings.TrimRight(string(b), "\x00")
+}
+
+func (r *rawFileReader) rationalAt(off int64, little bool) (float64, float64, bool) {
+	b, ok := r.readSlice(off, 8)
+	if !ok {
+		return 0, 0, false
+	}
+	var num, den uint32
+	if little {
+		num, den = binary.LittleEndian.Uint32(b[0:4]), binary.LittleEndian.Uint32(b[4:8])
+	} else {
+		num, den = binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint32(b[4:8])
+	}
+	return float64(num), float64(den), den != 0
 }
 
 // fastRawPreview locates an embedded JPEG preview directly from the RAW
-// container's header directory (TIFF IFDs/SubIFDs, Fuji RAF header, or Canon
-// CR3 boxes) and seeks straight to the chosen JPEG without reading the tens of
-// megabytes of compressed Bayer sensor data. It returns ok=false when the file
-// uses an unrecognized layout so callers can fall back to embeddedJPEG.
+// container's header directory (TIFF IFDs/SubIFDs, Nikon & Olympus MakerNotes,
+// Fuji RAF header, or Canon CR3 THMB/PRVW/trak boxes) and seeks straight to the
+// chosen JPEG without reading the tens of megabytes of Bayer sensor data.
 func fastRawPreview(ctx context.Context, path, ext string, edge int) ([]byte, metadata, bool, bool) {
+	data, meta, hasMeta, _, ok := fastRawPreviewWithInfo(ctx, path, ext, edge)
+	return data, meta, hasMeta, ok
+}
+
+func fastRawPreviewWithInfo(ctx context.Context, path, ext string, edge int) ([]byte, metadata, bool, int, bool) {
 	if ctx.Err() != nil {
-		return nil, metadata{}, false, false
+		return nil, metadata{}, false, 0, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, metadata{}, false, false
+		return nil, metadata{}, false, 0, false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() < 16 {
-		return nil, metadata{}, false, false
+		return nil, metadata{}, false, 0, false
 	}
 	fileSize := st.Size()
+	key := rawIndexKey{path: path, size: fileSize, modNano: st.ModTime().UnixNano()}
 
+	idx, ok := globalRawIndex.getOrBuild(ctx, key, func() (*rawFileIndex, bool) {
+		return buildRawFileIndex(f, fileSize, ext)
+	})
+	if !ok || idx == nil || idx.noFastPath || len(idx.previews) == 0 {
+		if idx != nil {
+			return nil, idx.meta, idx.hasMeta, 0, false
+		}
+		return nil, metadata{}, false, 0, false
+	}
+
+	ordered := orderRawPreviews(idx.previews, edge)
+	for _, c := range ordered {
+		if ctx.Err() != nil {
+			return nil, metadata{}, false, 0, false
+		}
+		if c.off < 0 || c.length < 16 || c.length > maxRawPreviewBytes || c.off > fileSize-c.length {
+			continue
+		}
+		out := make([]byte, c.length)
+		got, readErr := f.ReadAt(out, c.off)
+		if got < len(out) || (readErr != nil && !errors.Is(readErr, io.EOF)) {
+			continue
+		}
+		if w, h, dok := jpegDimensions(out); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
+			return out, idx.meta, idx.hasMeta, c.ifd1Orientation, true
+		}
+	}
+	return nil, idx.meta, idx.hasMeta, 0, false
+}
+
+func buildRawFileIndex(f *os.File, fileSize int64, ext string) (*rawFileIndex, bool) {
 	bufPtr := headerBufPool256K.Get().(*[]byte)
 	defer headerBufPool256K.Put(bufPtr)
 	hdrBuf := *bufPtr
 	readN := int(min(fileSize, int64(len(hdrBuf))))
-	n, err := io.ReadFull(f, hdrBuf[:readN])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, metadata{}, false, false
+	n, err := f.ReadAt(hdrBuf[:readN], 0)
+	if n < 16 || (err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+		return nil, false
 	}
 	header := hdrBuf[:n]
+	rr := newRawFileReader(f, fileSize, header)
 
 	rawMeta := metadataFromBytes(header, ext)
-	if rawMeta.Orientation == 0 {
-		rawMeta = readSeekedMetadata(path, ext, header, rawMeta)
-	}
-
 	var cands []rawPreviewCandidate
+
 	switch {
 	case bytes.HasPrefix(header, []byte("FUJIFILMCCD-RAW ")) && len(header) >= 92:
 		off := int64(binary.BigEndian.Uint32(header[84:88]))
 		length := int64(binary.BigEndian.Uint32(header[88:92]))
-		if off >= 92 && length >= 16 && length <= 64<<20 && off <= fileSize-length {
+		if off >= 92 && length >= 16 && length <= maxRawPreviewBytes && off <= fileSize-length {
 			cands = append(cands, rawPreviewCandidate{off: off, length: length})
+			if rawMeta.Orientation == 0 || rawMeta.Camera == "" {
+				if sample, ok := rr.readSlice(off, int(min(length, int64(jpegHeaderReadLimit)))); ok {
+					rawMeta = parseJPEGMetadata(sample, rawMeta)
+				}
+			}
 		}
 	case len(header) >= 12 && string(header[4:8]) == "ftyp":
-		cands = collectCR3Previews(f, fileSize)
+		cands, rawMeta = collectCR3PreviewsFromReader(rr, rawMeta)
 	case len(header) >= 8 && (string(header[:2]) == "II" || string(header[:2]) == "MM"):
-		cands = collectTIFFPreviews(header, fileSize)
-	}
-	if len(cands) == 0 {
-		return nil, rawMeta, false, false
+		cands, rawMeta = collectTIFFPreviewsFromReader(rr, rawMeta)
 	}
 
-	// Probe exact SOF dimensions for any candidate lacking them (and reject
-	// lossless Bayer SOF3 strips) with a tiny 4 KiB read before pulling bytes.
-	var probe [4096]byte
-	valid := cands[:0]
+	if len(cands) == 0 {
+		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true}, true
+	}
+
+	// Probe exact SOF dimensions (rejecting 12/14-bit lossless Bayer SOF3 strips).
+	valid := make([]rawPreviewCandidate, 0, len(cands))
+	seenSpan := make(map[int64]bool, len(cands))
 	for _, c := range cands {
-		if ctx.Err() != nil {
-			return nil, metadata{}, false, false
-		}
-		var sample []byte
-		if c.off+min(c.length, int64(len(probe))) <= int64(len(header)) {
-			sample = header[c.off : c.off+min(c.length, int64(len(probe)))]
-		} else {
-			if _, err := f.Seek(c.off, io.SeekStart); err != nil {
-				continue
-			}
-			pn := int(min(c.length, int64(len(probe))))
-			got, _ := io.ReadFull(f, probe[:pn])
-			sample = probe[:got]
-		}
-		if len(sample) < 4 || sample[0] != 0xff || sample[1] != 0xd8 {
+		if c.off <= 0 || c.length < 16 || c.length > maxRawPreviewBytes || c.off > fileSize-c.length {
 			continue
 		}
-		if w, h, ok := jpegDimensions(sample); ok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
-			c.w, c.h = w, h
-			valid = append(valid, c)
-		} else if c.w >= 16 && c.h >= 16 && int64(c.w)*int64(c.h) <= 120_000_000 {
-			// SOF sat past the first 4 KiB (large APP1/ICC); keep and validate after read.
-			valid = append(valid, c)
+		if seenSpan[c.off] {
+			continue
+		}
+		if probed, ok := probeRawCandidate(rr, c); ok {
+			seenSpan[probed.off] = true
+			valid = append(valid, probed)
 		}
 	}
+
 	if len(valid) == 0 {
-		return nil, rawMeta, false, false
+		return &rawFileIndex{meta: rawMeta, hasMeta: hasUsefulMetadata(rawMeta), noFastPath: true}, true
 	}
 
-	// Order candidates: for grid thumbnails pick the smallest preview that
-	// covers edge (avoiding decoding a 24 MP full preview for a 420px cell);
-	// for single-view previews pick the largest available preview.
+	// Single-big-preview formats (Fuji RAF, Panasonic RW2, single-preview DNG):
+	// extract the 15-30 KiB EXIF IFD1 thumbnail embedded inside the large preview
+	// JPEG so grid thumbnails avoid reading megabytes per cell.
+	hasSmall := false
+	smallestLargeIdx := -1
+	for i, c := range valid {
+		if max(c.w, c.h) <= 2048 && c.length <= 512<<10 {
+			hasSmall = true
+			break
+		}
+		if smallestLargeIdx < 0 || c.length < valid[smallestLargeIdx].length {
+			smallestLargeIdx = i
+		}
+	}
+	if !hasSmall && smallestLargeIdx >= 0 && valid[smallestLargeIdx].length > 256<<10 {
+		big := valid[smallestLargeIdx]
+		if thumb, embMeta, ok := findEmbeddedExifThumb(rr, big.off, big.length); ok && !seenSpan[thumb.off] {
+			seenSpan[thumb.off] = true
+			valid = append(valid, thumb)
+			if rawMeta.Orientation == 0 {
+				rawMeta.Orientation = embMeta.Orientation
+			}
+			if rawMeta.Camera == "" {
+				rawMeta.Camera = embMeta.Camera
+			}
+			if rawMeta.Lens == "" {
+				rawMeta.Lens = embMeta.Lens
+			}
+			if rawMeta.ISO == "" {
+				rawMeta.ISO = embMeta.ISO
+			}
+			if rawMeta.Shutter == "" {
+				rawMeta.Shutter = embMeta.Shutter
+			}
+			if rawMeta.Aperture == "" {
+				rawMeta.Aperture = embMeta.Aperture
+			}
+			if rawMeta.FocalLength == "" {
+				rawMeta.FocalLength = embMeta.FocalLength
+			}
+			if rawMeta.Captured.IsZero() {
+				rawMeta.Captured = embMeta.Captured
+			}
+		}
+	}
+
+	maxEdge := 0
+	for _, c := range valid {
+		if e := max(c.w, c.h); e > maxEdge {
+			maxEdge = e
+		}
+	}
+	if rawMeta.Width == 0 && rawMeta.Height == 0 && len(valid) > 0 {
+		// Preserve the largest preview dimensions only when sensor dimensions were absent.
+		best := valid[0]
+		for _, c := range valid[1:] {
+			if int64(c.w)*int64(c.h) > int64(best.w)*int64(best.h) {
+				best = c
+			}
+		}
+		if best.w > 0 && best.h > 0 && rawMeta.Orientation == 0 {
+			rawMeta.Width, rawMeta.Height = best.w, best.h
+		}
+	}
+
+	return &rawFileIndex{
+		meta:           rawMeta,
+		hasMeta:        true,
+		previews:       valid,
+		maxPreviewEdge: maxEdge,
+	}, true
+}
+
+func hasUsefulMetadata(m metadata) bool {
+	return m.Orientation != 0 || m.Width > 0 || m.Height > 0 || m.Camera != "" || m.ISO != "" || !m.Captured.IsZero()
+}
+
+func probeRawCandidate(rr *rawFileReader, c rawPreviewCandidate) (rawPreviewCandidate, bool) {
+	probeN := int(min(c.length, int64(rawFilePageSize)))
+	sample, ok := rr.readSlice(c.off, probeN)
+	if !ok || len(sample) < 4 || sample[0] != 0xff || sample[1] != 0xd8 {
+		return rawPreviewCandidate{}, false
+	}
+	if w, h, dok := jpegDimensions(sample); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
+		c.w, c.h = w, h
+		return c, true
+	}
+	// If APP1/ICC/XMP exceeded 4 KiB, probe up to 16 KiB before giving up.
+	if c.length > int64(rawFilePageSize) {
+		probe2 := int(min(c.length, int64(rawMaxProbeBytes)))
+		if sample2, ok2 := rr.readSlice(c.off, probe2); ok2 {
+			if w, h, dok := jpegDimensions(sample2); dok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
+				c.w, c.h = w, h
+				return c, true
+			}
+		}
+	}
+	// Keep only if container already supplied valid non-zero dimensions (SOF sits
+	// past 16 KiB); fastRawPreviewWithInfo re-validates jpegDimensions after read.
+	if c.w >= 16 && c.h >= 16 && int64(c.w)*int64(c.h) <= 120_000_000 {
+		return c, true
+	}
+	return rawPreviewCandidate{}, false
+}
+
+// findEmbeddedExifThumb locates an EXIF IFD1 JPEG thumbnail inside a larger
+// embedded JPEG preview (e.g. Fuji RAF or Panasonic RW2) and returns its
+// absolute file span.
+func findEmbeddedExifThumb(rr *rawFileReader, jpgOff, jpgLen int64) (rawPreviewCandidate, metadata, bool) {
+	readN := int(min(jpgLen, int64(rawExifThumbMaxRead)))
+	sample, ok := rr.readSlice(jpgOff, readN)
+	if !ok || len(sample) < 20 || sample[0] != 0xff || sample[1] != 0xd8 {
+		return rawPreviewCandidate{}, metadata{}, false
+	}
+	for i := 2; i+1 < len(sample); {
+		if sample[i] != 0xff {
+			i++
+			continue
+		}
+		for i < len(sample) && sample[i] == 0xff {
+			i++
+		}
+		if i >= len(sample) {
+			break
+		}
+		marker := sample[i]
+		i++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker >= 0xd0 && marker <= 0xd7 || marker == 0x01 {
+			continue
+		}
+		if i+2 > len(sample) {
+			break
+		}
+		length := int(sample[i])<<8 | int(sample[i+1])
+		if length < 2 || length > len(sample)-i {
+			break
+		}
+		segStart := i + 2
+		segEnd := i + length
+		if marker == 0xe1 && segEnd-segStart >= 14 && bytes.Equal(sample[segStart:segStart+6], []byte("Exif\x00\x00")) {
+			tiffRel := segStart + 6
+			off, tlen, ifd1Ori, tw, th, tok := exifJPEGThumbnailSpan(sample[tiffRel:segEnd])
+			if tok {
+				absOff := jpgOff + int64(tiffRel) + int64(off)
+				if absOff > jpgOff && int64(tlen) >= 16 && absOff+int64(tlen) <= jpgOff+jpgLen {
+					embMeta := parseJPEGMetadata(sample, metadata{})
+					return rawPreviewCandidate{
+						off:             absOff,
+						length:          int64(tlen),
+						w:               tw,
+						h:               th,
+						ifd1Orientation: ifd1Ori,
+						fromExifThumb:   true,
+					}, embMeta, true
+				}
+			}
+		}
+		i += length
+	}
+	return rawPreviewCandidate{}, metadata{}, false
+}
+
+// orderRawPreviews orders verified candidates for the requested target edge:
+//   - Grid thumbnails (edge <= thumbnailEdge):
+//     1. On Android (USB OTG I/O sensitive): smallest preview >= 160px first so
+//     grid scrolling pulls 15-50 KiB instead of megabytes.
+//     2. On Desktop: prefer crisp mid-size previews in [320, 2048] (e.g. Nikon
+//     640px MakerNote, 1620px SubIFD/PRVW/ARW), picking the smallest >= edge;
+//     otherwise prefer a 160px+ lightweight thumbnail (<= 256 KiB, matching
+//     regular camera JPEGs) over decoding a multi-megabyte 24-60 MP full JPEG;
+//     otherwise fall back to the smallest available preview.
+//   - Single-view & zoom (edge > thumbnailEdge):
+//     Pick the smallest preview with max(w,h) >= edge (avoiding decoding an
+//     8256px full preview when a 2560px mid preview fits the viewport), or the
+//     largest available preview when none covers edge.
+func orderRawPreviews(previews []rawPreviewCandidate, edge int) []rawPreviewCandidate {
+	out := slices.Clone(previews)
 	if edge <= thumbnailEdge {
-		slices.SortFunc(valid, func(a, b rawPreviewCandidate) int {
-			aCovers := max(a.w, a.h) >= edge
-			bCovers := max(b.w, b.h) >= edge
-			if aCovers != bCovers {
-				if aCovers {
+		if isAndroid {
+			slices.SortFunc(out, func(a, b rawPreviewCandidate) int {
+				aUsable := max(a.w, a.h) >= 160
+				bUsable := max(b.w, b.h) >= 160
+				if aUsable != bUsable {
+					if aUsable {
+						return -1
+					}
+					return 1
+				}
+				if aUsable {
+					if n := compareInt64(a.length, b.length); n != 0 {
+						return n
+					}
+					return compareInt64(int64(a.w)*int64(a.h), int64(b.w)*int64(b.h))
+				}
+				return compareInt64(int64(b.w)*int64(b.h), int64(a.w)*int64(a.h))
+			})
+			return out
+		}
+		thumbTier := func(c rawPreviewCandidate) int {
+			d := max(c.w, c.h)
+			if d >= 320 && d <= 2048 && c.length <= 1<<20 {
+				if d >= edge {
+					return 0 // Crisp, lightweight preview covering edge (e.g. Nikon 640px, 1620px)
+				}
+				return 1 // Crisp preview slightly below edge (e.g. 320-400px)
+			}
+			if d >= 160 && c.length <= 256<<10 {
+				return 2 // Fast EXIF/IFD1/THMB thumbnail (same tier as regular camera JPEGs)
+			}
+			if d >= edge {
+				return 3 // Full-size preview covering edge (decoded with jpegn 1/8 IDCT)
+			}
+			return 4
+		}
+		slices.SortFunc(out, func(a, b rawPreviewCandidate) int {
+			ta, tb := thumbTier(a), thumbTier(b)
+			if ta != tb {
+				if ta < tb {
 					return -1
 				}
 				return 1
 			}
-			if aCovers {
+			switch ta {
+			case 0, 3:
 				// Both cover edge: pick the smaller one to minimize I/O & decode.
 				if n := compareInt64(int64(a.w)*int64(a.h), int64(b.w)*int64(b.h)); n != 0 {
 					return n
 				}
 				return compareInt64(a.length, b.length)
+			default:
+				// Prefer higher resolution within the same lightweight tier.
+				if n := compareInt64(int64(b.w)*int64(b.h), int64(a.w)*int64(a.h)); n != 0 {
+					return n
+				}
+				return compareInt64(a.length, b.length)
 			}
-			// Neither covers edge: pick the largest available thumbnail.
-			if n := compareInt64(int64(b.w)*int64(b.h), int64(a.w)*int64(a.h)); n != 0 {
-				return n
-			}
-			return compareInt64(b.length, a.length)
 		})
-	} else {
-		slices.SortFunc(valid, func(a, b rawPreviewCandidate) int {
-			if n := compareInt64(int64(b.w)*int64(b.h), int64(a.w)*int64(a.h)); n != 0 {
-				return n
-			}
-			return compareInt64(b.length, a.length)
-		})
+		return out
 	}
 
-	for _, c := range valid {
-		if ctx.Err() != nil {
-			return nil, metadata{}, false, false
-		}
-		var out []byte
-		if c.off+c.length <= int64(len(header)) {
-			out = bytes.Clone(header[c.off : c.off+c.length])
-		} else {
-			if _, err := f.Seek(c.off, io.SeekStart); err != nil {
-				continue
+	// Single-view / zoom: smallest candidate covering edge (with a small 6%
+	// tolerance matching decodeJPEGAtSize), else largest available candidate.
+	minCover := max(1, (edge*15)/16)
+	slices.SortFunc(out, func(a, b rawPreviewCandidate) int {
+		aCovers := max(a.w, a.h) >= minCover
+		bCovers := max(b.w, b.h) >= minCover
+		if aCovers != bCovers {
+			if aCovers {
+				return -1
 			}
-			out = make([]byte, c.length)
-			if _, err := io.ReadFull(f, out); err != nil {
-				continue
+			return 1
+		}
+		if aCovers {
+			if n := compareInt64(int64(a.w)*int64(a.h), int64(b.w)*int64(b.h)); n != 0 {
+				return n
 			}
+			return compareInt64(a.length, b.length)
 		}
-		if w, h, ok := jpegDimensions(out); ok && w >= 16 && h >= 16 && int64(w)*int64(h) <= 120_000_000 {
-			return out, rawMeta, true, true
+		if n := compareInt64(int64(b.w)*int64(b.h), int64(a.w)*int64(a.h)); n != 0 {
+			return n
 		}
-	}
-	return nil, rawMeta, false, false
+		return compareInt64(b.length, a.length)
+	})
+	return out
 }
 
 func compareInt64(a, b int64) int {
@@ -421,22 +1021,61 @@ func compareInt64(a, b int64) int {
 	return 0
 }
 
-func collectTIFFPreviews(header []byte, fileSize int64) []rawPreviewCandidate {
-	if len(header) < 8 || (string(header[:2]) != "II" && string(header[:2]) != "MM") {
-		return nil
+func readU16Slice(b []byte, off int, little bool) uint16 {
+	if off < 0 || off+2 > len(b) {
+		return 0
 	}
-	r := tiffReader{b: header, little: string(header[:2]) == "II"}
-	magic := r.u16(2)
+	if little {
+		return binary.LittleEndian.Uint16(b[off : off+2])
+	}
+	return binary.BigEndian.Uint16(b[off : off+2])
+}
+
+func readU32Slice(b []byte, off int, little bool) uint32 {
+	if off < 0 || off+4 > len(b) {
+		return 0
+	}
+	if little {
+		return binary.LittleEndian.Uint32(b[off : off+4])
+	}
+	return binary.BigEndian.Uint32(b[off : off+4])
+}
+
+func readTIFFInt(b []byte, off int, typ uint16, little bool) int {
+	switch typ {
+	case 3:
+		return int(readU16Slice(b, off, little))
+	case 4, 13:
+		return int(readU32Slice(b, off, little))
+	default:
+		return 0
+	}
+}
+
+// collectTIFFPreviewsFromReader traverses IFD0, SubIFDs (0x014a), ExifIFD
+// (0x8769), next IFDs, Nikon MakerNote PreviewIFD (0x927c -> 0x0011), and
+// Olympus MakerNote CameraSettings previews (0x927c -> 0x2020 -> 0x0101/0x0102)
+// across the ENTIRE file using bounded ReadAt page caching.
+func collectTIFFPreviewsFromReader(rr *rawFileReader, m metadata) ([]rawPreviewCandidate, metadata) {
+	hdr, ok := rr.readSlice(0, 8)
+	if !ok || (string(hdr[:2]) != "II" && string(hdr[:2]) != "MM") {
+		return nil, m
+	}
+	little := string(hdr[:2]) == "II"
+	magic := readU16Slice(hdr, 2, little)
 	if magic != 42 && magic != 85 && magic != 0x4f52 && magic != 0x5352 {
-		return nil
+		return nil, m
 	}
 	isRW2 := magic == 85
+	ifd0Off := int64(readU32Slice(hdr, 4, little))
+
 	var out []rawPreviewCandidate
 	seen := make(map[int64]bool, 8)
-	visitedIFD := make(map[int]bool, 8)
+	visitedIFD := make(map[int64]bool, 16)
+	ifdCount := 0
 
 	add := func(off, length int64, w, h int) {
-		if off <= 0 || length < 16 || length > 64<<20 || off > fileSize-length {
+		if off <= 0 || length < 16 || length > maxRawPreviewBytes || off > rr.fileSize-length {
 			return
 		}
 		if seen[off] {
@@ -446,121 +1085,469 @@ func collectTIFFPreviews(header []byte, fileSize int64) []rawPreviewCandidate {
 		out = append(out, rawPreviewCandidate{off: off, length: length, w: w, h: h})
 	}
 
-	var walk func(off, depth int)
-	walk = func(off, depth int) {
-		if depth > 4 || off < 0 || off+2 > len(r.b) || visitedIFD[off] {
+	var walk func(off int64, depth int, isPrimaryBranch bool)
+	walk = func(off int64, depth int, isPrimaryBranch bool) {
+		if depth > 6 || ifdCount >= 48 || off < 0 || off+2 > rr.fileSize || visitedIFD[off] {
 			return
 		}
 		visitedIFD[off] = true
-		count := int(r.u16(off))
-		base := off + 2
+		ifdCount++
+		cntU, ok := rr.u16At(off, little)
+		if !ok {
+			return
+		}
+		count := min(int(cntU), 512)
+		tableBytes := count*12 + 4
+		if off+2+int64(tableBytes) > rr.fileSize {
+			avail := int(rr.fileSize - (off + 2))
+			if avail < 12 {
+				return
+			}
+			count = avail / 12
+			tableBytes = count * 12
+		}
+		table, ok := rr.readStable(off+2, tableBytes)
+		if !ok {
+			return
+		}
+
 		var jpgOff, jpgLen int64
 		var stripOff, stripLen int64
 		var compression, w, h int
-		var subIFDs []int
+		var subIFDs []int64
+		var exifIFDs []int64
+		var makerOff, makerLen int64
+
 		for i := 0; i < count; i++ {
-			entry := base + i*12
-			if entry+12 > len(r.b) {
+			entry := i * 12
+			if entry+12 > len(table) {
 				break
 			}
-			tag := r.u16(entry)
-			typ := r.u16(entry + 2)
-			n := r.u32(entry + 4)
+			tag := readU16Slice(table, entry, little)
+			typ := readU16Slice(table, entry+2, little)
+			n := readU32Slice(table, entry+4, little)
 			unit := tiffTypeSize(typ)
 			if unit == 0 || n == 0 {
 				continue
 			}
-			value := entry + 8
 			total := uint64(n) * uint64(unit)
 			inline := total <= 4
+			valField := entry + 8
+
 			switch tag {
+			case 0x0002: // Panasonic RW2 SensorWidth
+				if isRW2 && isPrimaryBranch && n == 1 && (typ == 3 || typ == 4) {
+					m.Width = max(m.Width, readTIFFInt(table, valField, typ, little))
+				}
+			case 0x0003: // Panasonic RW2 SensorHeight
+				if isRW2 && isPrimaryBranch && n == 1 && (typ == 3 || typ == 4) {
+					m.Height = max(m.Height, readTIFFInt(table, valField, typ, little))
+				}
 			case 0x002e: // Panasonic RW2 JpgFromRaw
-				if isRW2 && total > 4 && total <= 64<<20 {
-					add(int64(r.u32(value)), int64(total), 0, 0)
+				if isRW2 && !inline && total <= maxRawPreviewBytes {
+					add(int64(readU32Slice(table, valField, little)), int64(total), 0, 0)
 				}
 			case 0x0100:
 				if n == 1 && (typ == 3 || typ == 4) {
-					w = r.integer(value, typ)
+					w = readTIFFInt(table, valField, typ, little)
+					if isPrimaryBranch {
+						m.Width = max(m.Width, w)
+					}
 				}
 			case 0x0101:
 				if n == 1 && (typ == 3 || typ == 4) {
-					h = r.integer(value, typ)
+					h = readTIFFInt(table, valField, typ, little)
+					if isPrimaryBranch {
+						m.Height = max(m.Height, h)
+					}
 				}
 			case 0x0103:
 				if n == 1 && (typ == 3 || typ == 4) {
-					compression = r.integer(value, typ)
+					compression = readTIFFInt(table, valField, typ, little)
+				}
+			case 0x010f, 0x0110:
+				if isPrimaryBranch && total <= 256 && (m.Camera == "" || tag == 0x0110) {
+					var rawStr string
+					if inline {
+						rawStr = strings.TrimRight(string(table[valField:valField+int(total)]), "\x00")
+					} else {
+						rawStr = rr.asciiAt(int64(readU32Slice(table, valField, little)), int(total))
+					}
+					v := strings.TrimSpace(rawStr)
+					if v != "" {
+						if tag == 0x010f && m.Camera == "" {
+							m.Camera = v
+						} else if tag == 0x0110 {
+							if m.Camera == "" {
+								m.Camera = v
+							} else if !strings.Contains(m.Camera, v) {
+								m.Camera += " " + v
+							}
+						}
+					}
+				}
+			case 0x0112:
+				// Only trust primary IFD0 orientation so IFD1 thumbnail orientation never pollutes primary metadata.
+				if depth == 0 && isPrimaryBranch && n == 1 && (typ == 3 || typ == 4) && m.Orientation == 0 {
+					m.Orientation = readTIFFInt(table, valField, typ, little)
 				}
 			case 0x0201:
 				if n == 1 && (typ == 3 || typ == 4) {
-					jpgOff = int64(uint32(r.integer(value, typ)))
+					jpgOff = int64(uint32(readTIFFInt(table, valField, typ, little)))
 				}
 			case 0x0202:
 				if n == 1 && (typ == 3 || typ == 4) {
-					jpgLen = int64(uint32(r.integer(value, typ)))
+					jpgLen = int64(uint32(readTIFFInt(table, valField, typ, little)))
 				}
 			case 0x0111:
 				if n == 1 && (typ == 3 || typ == 4) {
-					stripOff = int64(uint32(r.integer(value, typ)))
+					stripOff = int64(uint32(readTIFFInt(table, valField, typ, little)))
 				}
 			case 0x0117:
 				if n == 1 && (typ == 3 || typ == 4) {
-					stripLen = int64(uint32(r.integer(value, typ)))
+					stripLen = int64(uint32(readTIFFInt(table, valField, typ, little)))
+				}
+			case 0x0132, 0x9003:
+				if isPrimaryBranch && !inline && total <= 64 && (m.Captured.IsZero() || tag == 0x9003) {
+					if t, tok := parseEXIFTime(strings.TrimSpace(rr.asciiAt(int64(readU32Slice(table, valField, little)), int(total)))); tok {
+						m.Captured = t
+					}
+				}
+			case 0x8827:
+				if isPrimaryBranch && m.ISO == "" && (typ == 3 || typ == 4) {
+					var iso int
+					if inline {
+						iso = readTIFFInt(table, valField, typ, little)
+					} else {
+						valOff := int64(readU32Slice(table, valField, little))
+						if typ == 3 {
+							if v, vok := rr.u16At(valOff, little); vok {
+								iso = int(v)
+							}
+						} else if v, vok := rr.u32At(valOff, little); vok {
+							iso = int(v)
+						}
+					}
+					if iso > 0 {
+						m.ISO = fmt.Sprintf("ISO %d", iso)
+					}
+				}
+			case 0x829a:
+				if isPrimaryBranch && m.Shutter == "" && typ == 5 && n == 1 {
+					if num, den, rok := rr.rationalAt(int64(readU32Slice(table, valField, little)), little); rok && num > 0 {
+						m.Shutter = formatExposure(num, den)
+					}
+				}
+			case 0x829d:
+				if isPrimaryBranch && m.Aperture == "" && typ == 5 && n == 1 {
+					if num, den, rok := rr.rationalAt(int64(readU32Slice(table, valField, little)), little); rok && num > 0 {
+						m.Aperture = fmt.Sprintf("f/%s", formatNumber(num, den))
+					}
+				}
+			case 0x920a:
+				if isPrimaryBranch && m.FocalLength == "" && typ == 5 && n == 1 {
+					if num, den, rok := rr.rationalAt(int64(readU32Slice(table, valField, little)), little); rok && num > 0 {
+						m.FocalLength = formatNumber(num, den) + " mm"
+					}
+				}
+			case 0xa002:
+				if isPrimaryBranch && n == 1 && (typ == 3 || typ == 4) {
+					m.Width = max(m.Width, readTIFFInt(table, valField, typ, little))
+				}
+			case 0xa003:
+				if isPrimaryBranch && n == 1 && (typ == 3 || typ == 4) {
+					m.Height = max(m.Height, readTIFFInt(table, valField, typ, little))
+				}
+			case 0xa434:
+				if isPrimaryBranch && m.Lens == "" && !inline && total <= 256 {
+					m.Lens = strings.TrimSpace(rr.asciiAt(int64(readU32Slice(table, valField, little)), int(total)))
+				}
+			case 0x927c: // MakerNote (Nikon PreviewIFD 0x0011, Olympus CameraSettings 0x2020)
+				if !inline && total >= 16 && total <= 64<<20 {
+					makerOff = int64(readU32Slice(table, valField, little))
+					makerLen = int64(total)
 				}
 			case 0x014a, 0x8769:
 				if typ == 4 || typ == 13 {
-					ptr := value
-					if !inline {
-						ptr = int(r.u32(value))
-					}
-					if ptr >= 0 && uint64(ptr)+uint64(min(int(n), 16))*4 <= uint64(len(r.b)) {
-						for k := 0; k < min(int(n), 16); k++ {
-							subIFDs = append(subIFDs, int(r.u32(ptr+k*4)))
+					cnt := min(int(n), 16)
+					if inline {
+						target := int64(readU32Slice(table, valField, little))
+						if tag == 0x8769 {
+							exifIFDs = append(exifIFDs, target)
+						} else {
+							subIFDs = append(subIFDs, target)
+						}
+					} else {
+						arrOff := int64(readU32Slice(table, valField, little))
+						if arr, aok := rr.readStable(arrOff, cnt*4); aok {
+							for k := 0; k < cnt; k++ {
+								target := int64(readU32Slice(arr, k*4, little))
+								if tag == 0x8769 {
+									exifIFDs = append(exifIFDs, target)
+								} else {
+									subIFDs = append(subIFDs, target)
+								}
+							}
 						}
 					}
 				}
 			}
 		}
+
 		if jpgOff > 0 && jpgLen >= 16 {
 			add(jpgOff, jpgLen, w, h)
 		}
-		if stripOff > 0 && stripLen >= 16 && stripLen <= 24<<20 && (compression == 6 || compression == 7) {
+		if stripOff > 0 && stripLen >= 16 && stripLen <= 32<<20 && (compression == 6 || compression == 7) {
 			add(stripOff, stripLen, w, h)
 		}
-		for _, sub := range subIFDs {
-			walk(sub, depth+1)
+		if makerOff > 0 && makerLen >= 16 {
+			collectMakerNotePreviews(rr, makerOff, makerLen, little, add)
 		}
-		if next := int(r.u32(base + count*12)); next > 0 {
-			walk(next, depth+1)
+		for _, sub := range subIFDs {
+			walk(sub, depth+1, isPrimaryBranch)
+		}
+		for _, ex := range exifIFDs {
+			walk(ex, depth+1, isPrimaryBranch)
+		}
+		if len(table) >= count*12+4 {
+			if next := int64(readU32Slice(table, count*12, little)); next > 0 {
+				walk(next, depth+1, false)
+			}
 		}
 	}
 
-	walk(int(r.u32(4)), 0)
-	return out
+	walk(ifd0Off, 0, true)
+	return out, m
 }
 
-func collectCR3Previews(f *os.File, fileSize int64) []rawPreviewCandidate {
+// collectMakerNotePreviews extracts vendor-specific embedded JPEG previews
+// stored inside EXIF MakerNote blocks without scanning sensor data:
+//   - Nikon Type-3 MakerNote ("Nikon\x00..." + inner TIFF) -> tag 0x0011 (PreviewIFD)
+//   - Olympus / OM System MakerNote ("OLYMPUS\x00II/MM" / "OLYMP\x00") ->
+//     tag 0x2020 (CameraSettings) -> 0x0101/0x0102 (PreviewImageStart/Length)
+func collectMakerNotePreviews(rr *rawFileReader, makerOff, makerLen int64, parentLittle bool, add func(off, length int64, w, h int)) {
+	if makerOff <= 0 || makerOff+18 > rr.fileSize {
+		return
+	}
+	hdr, ok := rr.readStable(makerOff, int(min(makerLen, 24)))
+	if !ok || len(hdr) < 12 {
+		return
+	}
+
+	// 1. Nikon Type-3 MakerNote ("Nikon\x00" + 4 version bytes + embedded TIFF header).
+	if len(hdr) >= 18 && bytes.Equal(hdr[:6], []byte("Nikon\x00")) && (string(hdr[10:12]) == "II" || string(hdr[10:12]) == "MM") {
+		base := makerOff + 10
+		innerLittle := string(hdr[10:12]) == "II"
+		if readU16Slice(hdr, 12, innerLittle) != 42 {
+			return
+		}
+		ifdRel := int64(readU32Slice(hdr, 14, innerLittle))
+		parseNikonMakerIFD(rr, base, base+ifdRel, innerLittle, add)
+		return
+	}
+
+	// 2. Olympus / OM System MakerNote v2 ("OLYMPUS\x00II" / "OLYMPUS\x00MM" + 2 bytes, IFD at +12).
+	if len(hdr) >= 14 && bytes.Equal(hdr[:8], []byte("OLYMPUS\x00")) && (string(hdr[8:10]) == "II" || string(hdr[8:10]) == "MM") {
+		innerLittle := string(hdr[8:10]) == "II"
+		parseOlympusMakerIFD(rr, makerOff, makerOff+12, innerLittle, add)
+		return
+	}
+
+	// 3. Older Olympus MakerNote ("OLYMP\x00" + 2 bytes, IFD at +8, file-absolute offsets).
+	if len(hdr) >= 10 && bytes.Equal(hdr[:6], []byte("OLYMP\x00")) {
+		parseOlympusMakerIFD(rr, 0, makerOff+8, parentLittle, add)
+		return
+	}
+}
+
+func parseNikonMakerIFD(rr *rawFileReader, base, ifdOff int64, little bool, add func(off, length int64, w, h int)) {
+	cntU, ok := rr.u16At(ifdOff, little)
+	if !ok {
+		return
+	}
+	count := min(int(cntU), 256)
+	if count == 0 {
+		return
+	}
+	table, ok := rr.readStable(ifdOff+2, count*12)
+	if !ok {
+		return
+	}
+	for i := 0; i < count; i++ {
+		entry := i * 12
+		tag := readU16Slice(table, entry, little)
+		if tag != 0x0011 { // NikonPreviewIFD
+			continue
+		}
+		typ := readU16Slice(table, entry+2, little)
+		n := readU32Slice(table, entry+4, little)
+		if n != 1 || (typ != 4 && typ != 13) {
+			continue
+		}
+		prevRel := int64(readU32Slice(table, entry+8, little))
+		parseNikonPreviewIFD(rr, base, base+prevRel, little, add)
+		return
+	}
+}
+
+func parseNikonPreviewIFD(rr *rawFileReader, base, ifdOff int64, little bool, add func(off, length int64, w, h int)) {
+	cntU, ok := rr.u16At(ifdOff, little)
+	if !ok {
+		return
+	}
+	count := min(int(cntU), 64)
+	if count == 0 {
+		return
+	}
+	table, ok := rr.readStable(ifdOff+2, count*12)
+	if !ok {
+		return
+	}
+	var start, length int64
+	var w, h int
+	for i := 0; i < count; i++ {
+		entry := i * 12
+		tag := readU16Slice(table, entry, little)
+		typ := readU16Slice(table, entry+2, little)
+		n := readU32Slice(table, entry+4, little)
+		if n != 1 || (typ != 3 && typ != 4) {
+			continue
+		}
+		val := int64(uint32(readTIFFInt(table, entry+8, typ, little)))
+		switch tag {
+		case 0x0100:
+			w = int(val)
+		case 0x0101:
+			h = int(val)
+		case 0x0201:
+			start = val
+		case 0x0202:
+			length = val
+		}
+	}
+	if start <= 0 || length < 16 || length > maxRawPreviewBytes {
+		return
+	}
+	relAbs := base + start
+	if rr.startsWithSOI(relAbs) {
+		add(relAbs, length, w, h)
+	} else if rr.startsWithSOI(start) {
+		add(start, length, w, h)
+	}
+}
+
+func parseOlympusMakerIFD(rr *rawFileReader, base, ifdOff int64, little bool, add func(off, length int64, w, h int)) {
+	cntU, ok := rr.u16At(ifdOff, little)
+	if !ok {
+		return
+	}
+	count := min(int(cntU), 256)
+	if count == 0 {
+		return
+	}
+	table, ok := rr.readStable(ifdOff+2, count*12)
+	if !ok {
+		return
+	}
+	var directStart, directLen int64
+	var csRel int64
+	for i := 0; i < count; i++ {
+		entry := i * 12
+		tag := readU16Slice(table, entry, little)
+		typ := readU16Slice(table, entry+2, little)
+		n := readU32Slice(table, entry+4, little)
+		switch tag {
+		case 0x0101: // PreviewImageStart
+			if n == 1 && (typ == 3 || typ == 4) {
+				directStart = int64(uint32(readTIFFInt(table, entry+8, typ, little)))
+			}
+		case 0x0102: // PreviewImageLength
+			if n == 1 && (typ == 3 || typ == 4) {
+				directLen = int64(uint32(readTIFFInt(table, entry+8, typ, little)))
+			}
+		case 0x0280: // Inline PreviewImage blob (older Olympus bodies)
+			if typ == 7 && n >= 16 && uint64(n) <= maxRawPreviewBytes {
+				off := int64(readU32Slice(table, entry+8, little))
+				if base > 0 && rr.startsWithSOI(base+off) {
+					add(base+off, int64(n), 0, 0)
+				} else if rr.startsWithSOI(off) {
+					add(off, int64(n), 0, 0)
+				}
+			}
+		case 0x2020: // CameraSettings sub-IFD
+			if n == 1 && (typ == 4 || typ == 13) {
+				csRel = int64(readU32Slice(table, entry+8, little))
+			}
+		}
+	}
+	tryAddOlympus := func(start, length int64) {
+		if start <= 0 || length < 16 || length > maxRawPreviewBytes {
+			return
+		}
+		if base > 0 && rr.startsWithSOI(base+start) {
+			add(base+start, length, 0, 0)
+		} else if rr.startsWithSOI(start) {
+			add(start, length, 0, 0)
+		}
+	}
+	tryAddOlympus(directStart, directLen)
+	if csRel > 0 {
+		csOff := csRel
+		if base > 0 && base+csRel+2 <= rr.fileSize {
+			csOff = base + csRel
+		}
+		csCntU, ok := rr.u16At(csOff, little)
+		if !ok {
+			return
+		}
+		csCount := min(int(csCntU), 256)
+		csTable, ok := rr.readStable(csOff+2, csCount*12)
+		if !ok {
+			return
+		}
+		var start, length int64
+		for i := 0; i < csCount; i++ {
+			entry := i * 12
+			tag := readU16Slice(csTable, entry, little)
+			typ := readU16Slice(csTable, entry+2, little)
+			n := readU32Slice(csTable, entry+4, little)
+			if n != 1 || (typ != 3 && typ != 4) {
+				continue
+			}
+			val := int64(uint32(readTIFFInt(csTable, entry+8, typ, little)))
+			switch tag {
+			case 0x0101:
+				start = val
+			case 0x0102:
+				length = val
+			}
+		}
+		tryAddOlympus(start, length)
+	}
+}
+
+// collectCR3PreviewsFromReader extracts all preview tiers from a Canon CR3
+// container: THMB (160px), PRVW (1620px), and full-resolution JPEG tracks in
+// moov/trak (via stco/co64 + stsz) without scanning mdat. It also harvests
+// CMT1/CMT2 EXIF metadata when moov sits past the initial 256 KiB prefix.
+func collectCR3PreviewsFromReader(rr *rawFileReader, m metadata) ([]rawPreviewCandidate, metadata) {
 	readBoxHeader := func(pos, limit int64) (boxType string, payloadStart, boxEnd int64, ok bool) {
 		if pos < 0 || pos+8 > limit {
 			return "", 0, 0, false
 		}
-		if _, err := f.Seek(pos, io.SeekStart); err != nil {
-			return "", 0, 0, false
-		}
-		var hdr [16]byte
-		if _, err := io.ReadFull(f, hdr[:8]); err != nil {
+		hdr, hok := rr.readSlice(pos, 8)
+		if !hok {
 			return "", 0, 0, false
 		}
 		size := uint64(binary.BigEndian.Uint32(hdr[:4]))
 		boxType = string(hdr[4:8])
 		header := uint64(8)
 		if size == 1 {
-			if pos+16 > limit {
+			extHdr, eok := rr.readSlice(pos+8, 8)
+			if !eok {
 				return "", 0, 0, false
 			}
-			if _, err := io.ReadFull(f, hdr[8:16]); err != nil {
-				return "", 0, 0, false
-			}
-			size = binary.BigEndian.Uint64(hdr[8:16])
+			size = binary.BigEndian.Uint64(extHdr)
 			header = 16
 		} else if size == 0 {
 			size = uint64(limit - pos)
@@ -571,17 +1558,15 @@ func collectCR3Previews(f *os.File, fileSize int64) []rawPreviewCandidate {
 		return boxType, pos + int64(header), pos + int64(size), true
 	}
 
-	// Find JPEG SOI within the first 64 bytes of a THMB/PRVW box.
 	findBoxJPEG := func(start, end int64) (rawPreviewCandidate, bool) {
-		if end-start < 20 || end-start > 32<<20 {
+		if end-start < 20 || end-start > maxRawPreviewBytes {
 			return rawPreviewCandidate{}, false
 		}
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
+		head, ok := rr.readSlice(start, int(min(int64(64), end-start)))
+		if !ok {
 			return rawPreviewCandidate{}, false
 		}
-		var head [64]byte
-		n, _ := io.ReadFull(f, head[:min(len(head), int(end-start))])
-		idx := bytes.Index(head[:n], []byte{0xff, 0xd8})
+		idx := bytes.Index(head, []byte{0xff, 0xd8})
 		if idx < 0 {
 			return rawPreviewCandidate{}, false
 		}
@@ -589,10 +1574,64 @@ func collectCR3Previews(f *os.File, fileSize int64) []rawPreviewCandidate {
 		return rawPreviewCandidate{off: off, length: end - off}, true
 	}
 
+	parseTrackPreview := func(trakStart, trakEnd int64) (rawPreviewCandidate, bool) {
+		var chunkOff, sampleSize int64
+		var walkBox func(start, end int64, depth int)
+		walkBox = func(start, end int64, depth int) {
+			if depth > 4 {
+				return
+			}
+			pos := start
+			for range 32 {
+				bType, pStart, bEnd, ok := readBoxHeader(pos, end)
+				if !ok {
+					break
+				}
+				switch bType {
+				case "mdia", "minf", "stbl":
+					walkBox(pStart, bEnd, depth+1)
+				case "stco":
+					if bEnd-pStart >= 12 {
+						if b, bok := rr.readSlice(pStart, 12); bok && binary.BigEndian.Uint32(b[4:8]) >= 1 {
+							chunkOff = int64(binary.BigEndian.Uint32(b[8:12]))
+						}
+					}
+				case "co64":
+					if bEnd-pStart >= 16 {
+						if b, bok := rr.readSlice(pStart, 16); bok && binary.BigEndian.Uint32(b[4:8]) >= 1 {
+							offU := binary.BigEndian.Uint64(b[8:16])
+							if offU <= uint64(math.MaxInt64) {
+								chunkOff = int64(offU)
+							}
+						}
+					}
+				case "stsz":
+					if bEnd-pStart >= 12 {
+						if b, bok := rr.readSlice(pStart, int(min(bEnd-pStart, 16))); bok {
+							fixed := binary.BigEndian.Uint32(b[4:8])
+							cnt := binary.BigEndian.Uint32(b[8:12])
+							if fixed > 0 {
+								sampleSize = int64(fixed)
+							} else if cnt >= 1 && len(b) >= 16 {
+								sampleSize = int64(binary.BigEndian.Uint32(b[12:16]))
+							}
+						}
+					}
+				}
+				pos = bEnd
+			}
+		}
+		walkBox(trakStart, trakEnd, 0)
+		if chunkOff > 0 && sampleSize >= 16 && sampleSize <= maxRawPreviewBytes && chunkOff <= rr.fileSize-sampleSize {
+			return rawPreviewCandidate{off: chunkOff, length: sampleSize}, true
+		}
+		return rawPreviewCandidate{}, false
+	}
+
 	var out []rawPreviewCandidate
 	var pos int64
 	for range 64 {
-		boxType, payloadStart, boxEnd, ok := readBoxHeader(pos, fileSize)
+		boxType, payloadStart, boxEnd, ok := readBoxHeader(pos, rr.fileSize)
 		if !ok {
 			break
 		}
@@ -604,30 +1643,43 @@ func collectCR3Previews(f *os.File, fileSize int64) []rawPreviewCandidate {
 				if !cok {
 					break
 				}
-				if cType == "uuid" && cEnd-cStart > 16 {
-					var u [16]byte
-					if _, err := io.ReadFull(f, u[:]); err == nil && bytes.Equal(u[:], cr3CanonUUID) {
-						mPos := cStart + 16
-						for range 32 {
-							mType, mStart, mEnd, mok := readBoxHeader(mPos, cEnd)
-							if !mok {
-								break
-							}
-							if mType == "THMB" || mType == "PRVW" {
-								if cand, ok := findBoxJPEG(mStart, mEnd); ok {
-									out = append(out, cand)
+				switch cType {
+				case "uuid":
+					if cEnd-cStart > 16 {
+						if u, uok := rr.readSlice(cStart, 16); uok && bytes.Equal(u, cr3CanonUUID) {
+							mPos := cStart + 16
+							for range 32 {
+								mType, mStart, mEnd, mok := readBoxHeader(mPos, cEnd)
+								if !mok {
+									break
 								}
+								switch mType {
+								case "THMB", "PRVW":
+									if cand, ok := findBoxJPEG(mStart, mEnd); ok {
+										out = append(out, cand)
+									}
+								case "CMT1", "CMT2":
+									if m.Orientation == 0 || m.Camera == "" {
+										n := int(min(mEnd-mStart, int64(jpegHeaderReadLimit)))
+										if buf, bok := rr.readSlice(mStart, n); bok {
+											m = parseTIFFPrimary(buf, m)
+										}
+									}
+								}
+								mPos = mEnd
 							}
-							mPos = mEnd
 						}
+					}
+				case "trak":
+					if cand, ok := parseTrackPreview(cStart, cEnd); ok {
+						out = append(out, cand)
 					}
 				}
 				cPos = cEnd
 			}
 		case "uuid":
 			if boxEnd-payloadStart > 16 {
-				var u [16]byte
-				if _, err := io.ReadFull(f, u[:]); err == nil && bytes.Equal(u[:], cr3PreviewUUID) {
+				if u, uok := rr.readSlice(payloadStart, 16); uok && bytes.Equal(u, cr3PreviewUUID) {
 					mPos := payloadStart + 16
 					for range 16 {
 						mType, mStart, mEnd, mok := readBoxHeader(mPos, boxEnd)
@@ -646,23 +1698,27 @@ func collectCR3Previews(f *os.File, fileSize int64) []rawPreviewCandidate {
 		}
 		pos = boxEnd
 	}
-	return out
+	return out, m
 }
 
 // Many camera RAW files carry a normal JPEG made by the camera. Choose the
-// largest complete embedded JPEG, not the first EXIF thumbnail. This works
-// without native libraries on every platform; files with no usable preview
-// fall back to the platform decoder. No source file is modified.
+// largest complete embedded JPEG, not the first EXIF thumbnail. Discovered
+// preview spans are cached in globalRawIndex so even non-standard RAW layouts
+// only scan once and serve subsequent requests via direct ReadAt.
 func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	const maxScan = 64 << 20
 	var data []byte
+	var fileSize, modNano int64
+	isRegular := false
 	if st, statErr := f.Stat(); statErr == nil && st.Mode().IsRegular() {
-		size := min(st.Size(), int64(maxScan))
+		isRegular = true
+		fileSize = st.Size()
+		modNano = st.ModTime().UnixNano()
+		size := min(fileSize, int64(maxRawFallbackScan))
 		data = make([]byte, size)
 		n, readErr := io.ReadFull(f, data)
 		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -670,13 +1726,14 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 		}
 		data = data[:n]
 	} else {
-		data, err = io.ReadAll(io.LimitReader(f, maxScan))
+		data, err = io.ReadAll(io.LimitReader(f, maxRawFallbackScan))
 		if err != nil {
 			return nil, err
 		}
 	}
 	var best []byte
 	var area int64
+	var discovered []rawPreviewCandidate
 	for at := 0; at < len(data)-2; {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -691,8 +1748,16 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 			candidate := data[at : at+n]
 			if w, h, ok := jpegDimensions(candidate); ok && w >= 16 && h >= 16 {
 				pixels := int64(w) * int64(h)
-				if pixels > area && pixels <= 120_000_000 {
-					best, area = candidate, pixels
+				if pixels <= 120_000_000 {
+					discovered = append(discovered, rawPreviewCandidate{
+						off:    int64(at),
+						length: int64(n),
+						w:      w,
+						h:      h,
+					})
+					if pixels > area {
+						best, area = candidate, pixels
+					}
 				}
 			}
 			at += n
@@ -702,6 +1767,26 @@ func embeddedJPEG(ctx context.Context, path string) ([]byte, error) {
 	}
 	if len(best) == 0 {
 		return nil, errors.New("未找到可用的内嵌预览")
+	}
+	if isRegular && len(discovered) > 0 {
+		maxEdge := 0
+		for _, c := range discovered {
+			if e := max(c.w, c.h); e > maxEdge {
+				maxEdge = e
+			}
+		}
+		key := rawIndexKey{path: path, size: fileSize, modNano: modNano}
+		prevMeta := metadata{}
+		hasMeta := false
+		if old, ok := globalRawIndex.get(key); ok && old != nil {
+			prevMeta, hasMeta = old.meta, old.hasMeta
+		}
+		globalRawIndex.put(key, &rawFileIndex{
+			meta:           prevMeta,
+			hasMeta:        hasMeta,
+			previews:       discovered,
+			maxPreviewEdge: maxEdge,
+		})
 	}
 	return bytes.Clone(best), nil
 }
